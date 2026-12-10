@@ -6,6 +6,8 @@ Nova Canvas is a single file, `nova-canvas.html`. There is nothing to install an
 
 ## Start
 
+**Try it now:** https://sburning.github.io/nova-canvas/ (works in Edge, Chrome and on Chromebooks; you bring your own AI key).
+
 1. Open `nova-canvas.html` in **Microsoft Edge** or **Google Chrome**, or on a **Chromebook** (see below). Double-clicking the file works.
 2. Choose an AI provider, paste your API key, and press **Check & list models**.
 3. Press **Start**, allow the microphone, and say what you'd like to make.
@@ -20,7 +22,7 @@ You can also host the folder on any static web host (GitHub Pages, SharePoint, a
 
 ## On a Chromebook
 
-1. Open the hosted address in Chrome.
+1. Open https://sburning.github.io/nova-canvas/ (or your own hosted copy) in Chrome.
 2. In Chrome's menu (⋮), choose **Cast, save and share → Install page as app** (older versions: **Install Nova Canvas**), or press the install icon in the address bar. Nova Canvas gets its own icon in the launcher and its own window.
 3. Allow the microphone the first time. Chrome remembers it for the site.
 
