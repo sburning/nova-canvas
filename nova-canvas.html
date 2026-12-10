@@ -1,0 +1,2896 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova Canvas</title>
+<meta name="theme-color" content="#18181c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%230a84ff'/%3E%3Cpath d='M32 14l4.5 13.5L50 32l-13.5 4.5L32 50l-4.5-13.5L14 32l13.5-4.5z' fill='%23fff'/%3E%3C/svg%3E">
+<!--
+  Nova Canvas: talk (or type, sketch, paste a picture) and watch a blank page become what you describe.
+  One self-contained file: no install, no server, no dependencies. Bring your own AI connection
+  (Claude, ChatGPT, Gemini, or any OpenAI-compatible endpoint such as Ollama, LM Studio or OpenRouter).
+
+  How it fits together:
+  - The canvas is a sandboxed iframe (scripts allowed, but NOT same-origin), so code the AI writes can
+    never read this page or the API key kept in its storage. A small helper script is added to each
+    generated page and talks to this page only through postMessage (pointing, sketch hit-tests, errors).
+  - Voice in: the browser's Web Speech API. Voice out: speechSynthesis (Edge's "Natural" voices are best).
+  - Each request sends the current page's HTML, a few recent turns, and anything you pointed at, sketched
+    or pasted. The AI answers with one spoken sentence and the complete new page in a ```html block.
+-->
+<style>
+  :root { color-scheme: dark; --bg: #18181c; --line: #34343c; --muted: #8e8e96; --text: #e8e8ea; --blue: #0a84ff; --pink: #ff2d92; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0f0f12; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); }
+  #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; background: #fff; }
+  button { font: inherit; color: inherit; cursor: pointer; border: 0; border-radius: 7px; padding: 4px 8px; background: #2f2f37; white-space: nowrap; }
+  button:hover { background: #42424c; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.on { background: var(--blue); }
+  button.primary { background: var(--blue); font-weight: 600; padding: 8px 16px; }
+  button.primary:hover { background: #2b95ff; }
+  button.danger { background: #5a2226; }
+  input, select { font: inherit; color: var(--text); background: #1b1b20; border: 1px solid #2c2c33; border-radius: 8px; padding: 6px 8px; }
+  input:focus, select:focus { outline: 2px solid var(--blue); outline-offset: -1px; }
+  a { color: #64b5ff; }
+
+  /* ---------- Nova panel ---------- */
+  .panel { position: fixed; right: 16px; bottom: 16px; z-index: 30; width: 370px; max-width: calc(100vw - 24px);
+    background: rgba(24,24,28,.95); border: 1px solid #3a3a42; border-radius: 14px; box-shadow: 0 10px 34px rgba(0,0,0,.4);
+    backdrop-filter: blur(8px); overflow: hidden; }
+  .panel.min .body { display: none; }
+  .head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; cursor: grab; user-select: none; touch-action: none; }
+  .head.dragging { cursor: grabbing; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #777; flex: none; }
+  .dot.listening { background: #34c759; animation: pulse 1.6s infinite; }
+  .dot.working { background: #ff9f0a; animation: pulse .9s infinite; }
+  .dot.speaking { background: var(--blue); animation: pulse .6s infinite; }
+  .dot.error { background: #ff453a; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .title { font-weight: 650; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title small { font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .body { padding: 0 10px 10px; display: flex; flex-direction: column; gap: 7px; }
+  .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .box { background: #1b1b20; border: 1px solid #2c2c33; border-radius: 9px; padding: 6px 8px; min-height: 20px; max-height: 110px;
+    overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .interim { color: var(--muted); }
+  .status { font-size: 12px; color: var(--muted); min-height: 16px; }
+  .status.error { color: #ff9a92; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chips:empty { display: none; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: #1d2b3d; border: 1px solid var(--blue);
+    border-radius: 8px; padding: 3px 4px 3px 8px; font-size: 12px; }
+  .chip.sk { background: #3a1d2e; border-color: var(--pink); }
+  .chip.warn { background: #3a2c14; border-color: #ff9f0a; }
+  .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; }
+  .chip img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+  .chip button { padding: 0 6px; background: none; color: var(--muted); }
+  .chip button:hover { color: #fff; }
+  form.ask { display: flex; gap: 6px; }
+  form.ask input { flex: 1; min-width: 0; }
+  .tools { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tools button { flex: 1 0 auto; }
+  .note { font-size: 11.5px; color: #ffd28a; }
+  .note:empty { display: none; }
+
+  /* animated face (⚙ Look) */
+  .stage { display: none; position: relative; height: 176px; place-items: center; margin: -4px 0 2px; }
+  .panel.avatar .stage { display: grid; }
+  .panel.avatar .you-wrap { display: none; }
+  .face { width: 168px; height: 176px; position: relative; z-index: 1; }
+  .halo { position: absolute; width: 150px; height: 150px; border-radius: 50%; background: radial-gradient(circle, rgba(10,132,255,.28), transparent 68%); transition: background .4s; }
+  .panel.mood-listening .halo { background: radial-gradient(circle, rgba(52,199,89,.26), transparent 68%); }
+  .panel.mood-working .halo { background: radial-gradient(circle, rgba(255,159,10,.3), transparent 68%); animation: pulse 1.2s infinite; }
+  .panel.mood-error .halo { background: radial-gradient(circle, rgba(255,69,58,.3), transparent 68%); }
+  .thinkdots { position: absolute; top: 16px; right: 70px; display: none; gap: 4px; z-index: 2; }
+  .panel.mood-working .thinkdots { display: flex; }
+  .thinkdots i { width: 7px; height: 7px; border-radius: 50%; background: #ffcf7a; animation: pulse 1s infinite; }
+  .thinkdots i:nth-child(2) { animation-delay: .2s; } .thinkdots i:nth-child(3) { animation-delay: .4s; }
+
+  /* ---------- sketch ---------- */
+  #sketch { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 20; display: none; cursor: crosshair; touch-action: none; }
+  body.sketching #sketch { display: block; }
+  .skbar { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 25; display: none; gap: 5px; align-items: center;
+    background: rgba(24,24,28,.96); border: 1px solid var(--pink); border-radius: 12px; padding: 6px 8px; box-shadow: 0 8px 26px rgba(0,0,0,.35);
+    max-width: calc(100vw - 24px); flex-wrap: wrap; justify-content: center; }
+  body.sketching #skbar { display: flex; }
+  #adjbar { border-color: var(--blue); }
+  body.adjusting #adjbar { display: flex; }
+  #adjbar button.on { background: var(--blue); }
+  .skbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 3px; }
+  .skbar button.on { background: var(--pink); }
+  .skbar .hint { color: var(--muted); font-size: 12px; margin: 0 4px; }
+  .sktext { position: fixed; z-index: 26; width: 230px; border-color: var(--pink); }
+
+  /* ---------- modals ---------- */
+  .modal { position: fixed; inset: 0; z-index: 40; display: none; place-items: center; background: rgba(8,8,12,.62); padding: 16px; }
+  .modal.open { display: grid; }
+  .card { width: min(560px, 100%); max-height: calc(100vh - 32px); overflow: auto; background: var(--bg); border: 1px solid #3a3a42;
+    border-radius: 16px; padding: 20px 22px; box-shadow: 0 18px 60px rgba(0,0,0,.5); }
+  .card h2 { margin: 0 0 4px; font-size: 20px; }
+  .card h3 { margin: 18px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .card p { margin: 6px 0; color: #c7c7cc; }
+  .row { display: grid; grid-template-columns: 130px 1fr; gap: 8px; align-items: center; margin: 7px 0; }
+  .row > label { color: #c7c7cc; }
+  .row .inline { display: flex; gap: 6px; align-items: center; }
+  .row .inline > input, .row .inline > select { flex: 1; min-width: 0; }
+  .small { font-size: 12px; color: var(--muted); }
+  .ok { color: #6be38a; } .bad { color: #ff8a80; }
+  .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+  .welcome { text-align: center; width: min(520px, 100%); }
+  .welcome .big { font-size: 28px; font-weight: 750; margin: 6px 0 6px; }
+  .welcome ul { text-align: left; color: #c7c7cc; margin: 14px auto; padding-left: 20px; max-width: 420px; }
+  .welcome li { margin: 4px 0; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-top: 12px; }
+  .gcard { background: #1f1f25; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+  .gthumb { position: relative; height: 110px; overflow: hidden; background: #fff; cursor: pointer; }
+  .gthumb iframe { position: absolute; left: 0; top: 0; width: 800px; height: 520px; border: 0; transform: scale(.2125); transform-origin: 0 0; pointer-events: none; }
+  .gmeta { padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; }
+  .gmeta b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gmeta .tools button { padding: 3px 6px; font-size: 12px; }
+  .card.wide { width: min(860px, 100%); }
+  .people { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+  .person { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 10px; background: #1f1f25; }
+  .person.cur { border-color: var(--blue); }
+  .person .pe { font-size: 22px; width: 30px; text-align: center; }
+  .whois { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 10px 0 4px; }
+  .whois button { font-size: 15px; }
+  .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 50; background: #2a2a31; border: 1px solid #3a3a42;
+    padding: 8px 14px; border-radius: 10px; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  .toast.show { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) { .dot, .halo, .thinkdots i { animation: none !important; } }
+</style>
+</head>
+<body>
+<iframe id="canvas" title="Your canvas" sandbox="allow-scripts allow-forms allow-pointer-lock"></iframe>
+<svg id="sketch" xmlns="http://www.w3.org/2000/svg"><g id="skg"></g></svg>
+<div class="skbar" id="skbar"></div>
+<div class="skbar" id="adjbar"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ======================================================================
+  // Small helpers
+  // ======================================================================
+  const $ = (s) => document.querySelector(s);
+  function h(tag, props = {}, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'style') el.style.cssText = v;
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (k === 'value' || k === 'checked' || k === 'selected') el[k] = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+    return el;
+  }
+  // ChromeOS keeps Alt+Shift+S (quick settings) and turns Alt+click into a right-click, so it gets its own shortcuts and hints.
+  const CROS = /\bCrOS\b/.test(navigator.userAgent);
+  const SKETCH_KEY = CROS ? 'Ctrl+Shift+S' : 'Alt+Shift+S';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const words = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+  // People: everyone who uses this browser gets their own settings, AI key, canvas and gallery.
+  // The first person keeps the original storage names, so everything saved before people existed stays theirs.
+  // ?person=Sam in the address opens straight to Sam.
+  const people = (() => {
+    let reg = null;
+    try { reg = JSON.parse(localStorage.getItem('novaCanvas.people') || 'null'); } catch { /* blocked */ }
+    if (!reg || !Array.isArray(reg.list) || !reg.list.length) reg = { list: [{ id: 'default', name: '', emoji: '🙂' }], current: 'default' };
+    const asked = new URLSearchParams(location.search).get('person');
+    const byName = asked && reg.list.find((p) => p.name.toLowerCase() === asked.trim().toLowerCase());
+    if (byName) reg.current = byName.id;
+    if (!reg.list.some((p) => p.id === reg.current)) reg.current = reg.list[0].id;
+    return reg;
+  })();
+  const savePeople = () => { try { localStorage.setItem('novaCanvas.people', JSON.stringify(people)); } catch { /* blocked */ } };
+  const me = () => people.list.find((p) => p.id === people.current);
+  const nameOf = (p) => (p && p.name) || 'Me';
+  const prefixOf = (id) => (id === 'default' ? 'novaCanvas.' : `novaCanvas.p.${id}.`);
+  const dbNameOf = (id) => (id === 'default' ? 'nova-canvas' : `nova-canvas.${id}`);
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(prefixOf(people.current) + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem(prefixOf(people.current) + k, JSON.stringify(v)); } catch { /* storage full or blocked */ } },
+  };
+  let toastTimer = 0;
+  function toast(text) {
+    const t = $('#toast');
+    t.textContent = text;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+
+  // ======================================================================
+  // Settings
+  // ======================================================================
+  const PROVIDERS = {
+    anthropic: { label: 'Claude (Anthropic)', short: 'Claude', model: 'claude-opus-5-5', keyUrl: 'https://console.anthropic.com/settings/keys', keyHint: 'sk-ant-…' },
+    openai: { label: 'ChatGPT (OpenAI)', short: 'ChatGPT', model: 'gpt-5', keyUrl: 'https://platform.openai.com/api-keys', keyHint: 'sk-…' },
+    gemini: { label: 'Gemini (Google)', short: 'Gemini', model: 'gemini-3.5-flash-lite', keyUrl: 'https://aistudio.google.com/apikey', keyHint: 'AIza…' },
+    compat: { label: 'Other (OpenAI-compatible)', short: 'your AI server', model: 'llama3.2', base: 'http://localhost:11434/v1', keyOptional: true, keyHint: 'optional' },
+  };
+
+  const SETTING_DEFAULTS = {
+    provider: 'anthropic',
+    models: {}, // provider -> model name
+    base: PROVIDERS.compat.base, // OpenAI-compatible base URL
+    rememberKeys: true,
+    voiceName: '',
+    rate: 1,
+    lang: navigator.language && /^[a-z]{2}-[A-Z]{2}$/.test(navigator.language) ? navigator.language : 'en-US',
+    silenceMs: 1200,
+    ack: 'voice', // 'voice' ("Got it."), 'chime' or 'off'
+    wake: false, // only act on speech that starts with "Nova"
+    avatar: false, // animated face instead of the text panel
+    snap: true, // ✥ Adjust: snap into line with other things
+    panelPos: '',
+  };
+  const settings = Object.assign({}, SETTING_DEFAULTS, store.get('settings', {}));
+  const saveSettings = () => store.set('settings', settings);
+
+  // API keys live apart from the other settings: localStorage when "remember" is on, else only for this tab.
+  function loadKeys() {
+    try { return JSON.parse((settings.rememberKeys ? localStorage : sessionStorage).getItem(prefixOf(people.current) + 'keys') || '{}'); } catch { return {}; }
+  }
+  let keys = loadKeys();
+  function saveKeys() {
+    try {
+      const k = prefixOf(people.current) + 'keys';
+      localStorage.removeItem(k);
+      sessionStorage.removeItem(k);
+      (settings.rememberKeys ? localStorage : sessionStorage).setItem(k, JSON.stringify(keys));
+    } catch { /* blocked */ }
+  }
+  const modelFor = (p = settings.provider) => (settings.models[p] || PROVIDERS[p].model).trim();
+  const configured = () => !!(keys[settings.provider] || PROVIDERS[settings.provider].keyOptional) && !!modelFor();
+
+  // ======================================================================
+  // The AI connection: one interface, one adapter per provider (plain fetch, no SDKs)
+  //   callModel({ system, turns, signal }) -> { text, truncated, refused }
+  //   turns: [{ role: 'user' | 'assistant', text, images?: [{ mime, data }] }]
+  // ======================================================================
+  // Room for the answer. On models that think first, the thinking counts against this too, so be generous:
+  // the cost is only what is actually written. A model that allows less gets SMALL_OUT instead (see callModel).
+  const MAX_OUT = { anthropic: 64000, openai: 64000, gemini: 65536, compat: 16000 };
+  const SMALL_OUT = 16000;
+  const CONTINUE = 'You were cut off because the reply got too long. Continue exactly where you stopped: no repetition, no preamble, nothing before the next character of the page. Finish the page and close the code block.';
+
+  class AIError extends Error {
+    constructor(message, { status, detail, spoken } = {}) { super(message); this.status = status; this.detail = detail; this.spoken = spoken || message; }
+  }
+
+  async function readError(res) {
+    let detail = '';
+    try {
+      const j = await res.json();
+      detail = (j.error && (j.error.message || j.error.type)) || j.message || JSON.stringify(j).slice(0, 300);
+    } catch {
+      try { detail = (await res.text()).slice(0, 300); } catch { /* nothing */ }
+    }
+    return detail;
+  }
+
+  function friendlyError(status, detail, provider, model) {
+    const name = PROVIDERS[provider].short;
+    if (status === 401 || status === 403) return new AIError(`${name} turned down the API key. Check it in ⚙ Settings.`, { status, detail });
+    if (status === 404) return new AIError(`${name} doesn't know the model "${model}". Pick another one in ⚙ Settings.`, { status, detail, spoken: `${name} doesn't know that model. Pick another one in settings.` });
+    if (status === 429) return new AIError(`${name} says we're over the rate limit or out of credit. Wait a moment, or check your plan.`, { status, detail });
+    if (status >= 500) return new AIError(`${name} is having trouble right now. Try again in a moment.`, { status, detail });
+    return new AIError(`${name} didn't accept the request${detail ? ': ' + detail : '.'}`, { status, detail, spoken: `${name} didn't accept that request. The details are in the panel.` });
+  }
+
+  /** POST and return the open response; turns network and HTTP failures into plain-English errors. */
+  async function open(url, headers, body, signal, provider, model) {
+    let res;
+    try {
+      res = await fetch(url, { method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, headers), body: JSON.stringify(body), signal });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      const extra = provider === 'compat' ? ' Make sure the server is running and allows browser requests (for Ollama, set OLLAMA_ORIGINS).' : '';
+      throw new AIError(`I couldn't reach ${PROVIDERS[provider].short}. Check your internet connection.${extra}`, { spoken: `I couldn't reach ${PROVIDERS[provider].short}. Check your connection.` });
+    }
+    if (!res.ok) {
+      const detail = await readError(res);
+      const err = friendlyError(res.status, detail, provider, model);
+      err.raw = detail;
+      // A retired model whose error names its replacement ("...please use models/gemini-3.5-flash-lite"): remember it.
+      const sug = /\buse\s+(?:the\s+)?(?:models\/)?([a-z][\w.-]*\d[\w.-]*)/i.exec(detail || '');
+      if (sug && sug[1].replace(/[.]+$/, '') !== model && /no longer|deprecat|retired|not (?:found|available|supported)/i.test(detail)) err.suggested = sug[1].replace(/[.]+$/, '');
+      throw err;
+    }
+    return res;
+  }
+
+  /** Server-sent events: yields each event's data. */
+  async function* sse(res) {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const take = (chunk) => chunk.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let m;
+      while ((m = /\r?\n\r?\n/.exec(buf))) {
+        const data = take(buf.slice(0, m.index));
+        buf = buf.slice(m.index + m[0].length);
+        if (data) yield data;
+      }
+    }
+    const rest = take(buf + dec.decode());
+    if (rest) yield rest;
+  }
+  const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
+  const isStream = (res) => /event-stream/i.test(res.headers.get('content-type') || '');
+
+  // Each adapter streams: onText(textSoFar) is called as the reply arrives. Returns { text, truncated, refused }.
+  const ADAPTERS = {
+    async anthropic({ system, turns, signal, key, model, onText, maxOut }) {
+      const content = (t) => (t.images && t.images.length
+        ? [...t.images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mime, data: i.data } })), { type: 'text', text: t.text }]
+        : t.text);
+      const body = { model, max_tokens: maxOut, stream: true, system, messages: turns.map((t) => ({ role: t.role, content: content(t) })) };
+      const headers = {
+        'x-api-key': key,
+        'anthropic-version': '2026-10-21',
+        'anthropic-dangerous-direct-browser-access': 'true', // lets a page call the API straight from the browser
+      };
+      // Newer models: set effort explicitly, and let the API retry a refused request on a suitable model
+      // (on a stream the fallback continues the same stream, so the text simply keeps arriving).
+      const extras = {};
+      if (/^claude-(opus|sonnet|haiku|fable|mythos)-5/.test(model)) extras.output_config = { effort: 'medium' };
+      if (/^claude-(opus-5-5|opus-5|fable-5-[12]|sonnet-5-5)$/.test(model)) extras.fallbacks = 'default';
+      const send = (withExtras) => open('https://api.anthropic.com/v1/messages',
+        withExtras && extras.fallbacks ? Object.assign({ 'anthropic-beta': 'server-side-fallback-2026-07-01' }, headers) : headers,
+        withExtras ? Object.assign({}, body, extras) : body, signal, 'anthropic', model);
+      let res;
+      try {
+        res = await send(true);
+      } catch (e) {
+        // An older or custom model may not take the extras: try once more without them.
+        if (e.status === 400 && Object.keys(extras).length && /effort|output_config|fallback|beta/i.test(e.raw || '')) res = await send(false);
+        else throw e;
+      }
+      if (!isStream(res)) {
+        // A proxy that ignored "stream": read the whole answer at once.
+        const j = await res.json();
+        const text = (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+        onText(text);
+        return { text, truncated: j.stop_reason === 'max_tokens', refused: j.stop_reason === 'refusal' };
+      }
+      let text = '';
+      let stop = null;
+      for await (const data of sse(res)) {
+        const ev = json(data);
+        if (!ev) continue;
+        if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') { text += ev.delta.text; onText(text); }
+        else if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) stop = ev.delta.stop_reason;
+        else if (ev.type === 'error') {
+          const msg = (ev.error && ev.error.message) || 'unknown error';
+          throw new AIError(`Claude had a problem partway through: ${msg}`, { detail: msg, spoken: 'Claude had a problem with that one. Try again in a moment.' });
+        }
+      }
+      return { text, truncated: stop === 'max_tokens', refused: stop === 'refusal' };
+    },
+
+    async openai(args) { return openaiLike(args, 'https://api.openai.com/v1/chat/completions', 'openai'); },
+    async compat(args) { return openaiLike(args, settings.base.replace(/\/+$/, '') + '/chat/completions', 'compat'); },
+
+    async gemini({ system, turns, signal, key, model, onText, maxOut }) {
+      const body = {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: turns.map((t) => ({
+          role: t.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: t.text }, ...(t.images || []).map((i) => ({ inline_data: { mime_type: i.mime, data: i.data } }))],
+        })),
+        generationConfig: { maxOutputTokens: maxOut },
+      };
+      const res = await open(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+        { 'x-goog-api-key': key }, body, signal, 'gemini', model);
+      let text = '';
+      let finish = '';
+      let blocked = false;
+      // A proxy that ignored streaming answers with one JSON array of the same chunks.
+      const events = isStream(res) ? sse(res) : (async function* () { const j = await res.json(); for (const c of [].concat(j)) yield JSON.stringify(c); })();
+      for await (const data of events) {
+        const j = json(data);
+        if (!j) continue;
+        if (j.error) throw new AIError(`Gemini had a problem partway through: ${j.error.message || 'unknown error'}`, { detail: j.error.message, spoken: 'Gemini had a problem with that one. Try again in a moment.' });
+        if (j.promptFeedback && j.promptFeedback.blockReason) blocked = true;
+        const cand = j.candidates && j.candidates[0];
+        if (!cand) continue;
+        const piece = ((cand.content && cand.content.parts) || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+        if (piece) { text += piece; onText(text); }
+        if (cand.finishReason) finish = cand.finishReason;
+      }
+      return { text, truncated: finish === 'MAX_TOKENS', refused: blocked || /SAFETY|BLOCKLIST|PROHIBITED/.test(finish) };
+    },
+  };
+
+  async function openaiLike({ system, turns, signal, key, model, onText, maxOut }, url, provider) {
+    const messages = [{ role: 'system', content: system }, ...turns.map((t) => ({
+      role: t.role,
+      content: t.images && t.images.length
+        ? [{ type: 'text', text: t.text }, ...t.images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.data}` } }))]
+        : t.text,
+    }))];
+    const body = { model, messages, stream: true };
+    if (provider === 'openai') body.max_completion_tokens = maxOut; else body.max_tokens = maxOut;
+    const res = await open(url, key ? { authorization: `Bearer ${key}` } : {}, body, signal, provider, model);
+    const flat = (c) => (Array.isArray(c) ? c.map((p) => p.text || '').join('') : c || '');
+    if (!isStream(res)) {
+      // A server that ignored "stream": read the whole answer at once.
+      const j = await res.json();
+      const choice = j.choices && j.choices[0];
+      const text = flat(choice && choice.message && choice.message.content);
+      onText(text);
+      return { text, truncated: !!choice && choice.finish_reason === 'length', refused: !!choice && choice.finish_reason === 'content_filter' };
+    }
+    let text = '';
+    let finish = '';
+    for await (const data of sse(res)) {
+      if (data.trim() === '[DONE]') break;
+      const j = json(data);
+      if (!j) continue;
+      if (j.error) throw new AIError(`${PROVIDERS[provider].short} had a problem partway through: ${j.error.message || 'unknown error'}`, { detail: j.error.message, spoken: `${PROVIDERS[provider].short} had a problem with that one. Try again in a moment.` });
+      const choice = j.choices && j.choices[0];
+      if (!choice) continue;
+      const piece = flat(choice.delta && choice.delta.content);
+      if (piece) { text += piece; onText(text); }
+      if (choice.finish_reason) finish = choice.finish_reason;
+    }
+    return { text, truncated: finish === 'length', refused: finish === 'content_filter' };
+  }
+
+  async function callModel({ system, turns, signal, onText = () => {} }) {
+    const p = settings.provider;
+    let maxOut = MAX_OUT[p] || SMALL_OUT;
+    const run = async () => {
+      try {
+        return await ADAPTERS[p]({ system, turns, signal, onText, maxOut, key: keys[p] || '', model: modelFor(p) });
+      } catch (e) {
+        // This model allows a smaller answer than we asked for: ask for less.
+        if (e.status === 400 && maxOut > SMALL_OUT && /max_tokens|max_completion_tokens|maxOutputTokens|output tokens|max.?tokens/i.test((e.raw || '') + e.message)) {
+          maxOut = SMALL_OUT;
+          return ADAPTERS[p]({ system, turns, signal, onText, maxOut, key: keys[p] || '', model: modelFor(p) });
+        }
+        throw e;
+      }
+    };
+    try {
+      return await run();
+    } catch (e) {
+      if (!e.suggested) throw e;
+      // The provider retired the model and named its replacement: switch to it (and keep it) and try once more.
+      const old = modelFor(p);
+      settings.models[p] = e.suggested;
+      saveSettings();
+      renderButtons();
+      toast(`${old} was retired: switched to ${e.suggested}`);
+      return run();
+    }
+  }
+
+  /** List the models a key can use (also the connection test). */
+  async function listModels(provider, key, base = settings.base) {
+    const get = async (url, headers) => {
+      let res;
+      try { res = await fetch(url, { headers }); } catch { throw new AIError(`Couldn't reach ${PROVIDERS[provider].short}.` + (provider === 'compat' ? ' Is the server running, and does it allow browser requests?' : '')); }
+      if (!res.ok) throw friendlyError(res.status, await readError(res), provider, modelFor(provider));
+      return res.json();
+    };
+    if (provider === 'anthropic') {
+      const j = await get('https://api.anthropic.com/v1/models?limit=100', { 'x-api-key': key, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true' });
+      return (j.data || []).map((m) => m.id);
+    }
+    if (provider === 'openai') {
+      const j = await get('https://api.openai.com/v1/models', { authorization: `Bearer ${key}` });
+      return (j.data || []).map((m) => m.id).filter((id) => /^(gpt|o\d|chatgpt)/.test(id) && !/audio|realtime|tts|transcribe|image|search|embedding/.test(id)).sort().reverse();
+    }
+    if (provider === 'gemini') {
+      const j = await get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { 'x-goog-api-key': key });
+      return (j.models || []).filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map((m) => m.name.replace(/^models\//, '')).filter((id) => /gemini/.test(id)).reverse();
+    }
+    const j = await get(base.replace(/\/+$/, '') + '/models', key ? { authorization: `Bearer ${key}` } : {});
+    return (j.data || j.models || []).map((m) => m.id || m.name).filter(Boolean);
+  }
+
+  // ======================================================================
+  // What Nova is told
+  // ======================================================================
+  const SYSTEM = `You are Nova, a warm, playful creative partner. The person talks to you out loud while looking at a web page you build for them. It starts as a blank canvas and becomes whatever they imagine: pictures, scenes, animations, posters, greeting cards, games, stories, little apps.
+
+Every turn you get the current page and their request. Reply in exactly this form:
+1. One or two short, friendly sentences that will be read aloud, saying what you made or changed. Plain spoken words only: no markdown, no code, no lists, no emoji, no URLs. Write this first: it is spoken while you write the rest.
+2. Then the change, in ONE of two ways:
+   a. Edits, for a targeted change to an existing page (most requests: recolour, resize, move, add or remove one thing). One \`\`\`edits code block holding one or more blocks like this:
+<<<<<<< SEARCH
+lines copied exactly from the current page
+=======
+the lines that replace them
+>>>>>>> REPLACE
+      Each SEARCH must be copied character for character from the current page, including indentation, and must match only one place: include a line or two of context if needed. Keep each block small; use several blocks for changes in several places, in the order they appear in the page. To add something new, SEARCH for the line it goes after and repeat that line in the replacement, followed by the new lines.
+   b. The complete page in a single \`\`\`html code block, from <!DOCTYPE html> to </html>: when the canvas is blank, when they want something new, or when most of the page changes.
+Prefer edits whenever they will do: they are much faster for the person.
+Never say you changed, added or fixed something unless your reply includes the code that does it. Every REPLACE must differ from its SEARCH. If the change needs code in several places (for example a value set in both the CSS and the JavaScript), change every place.
+
+Rules for the page:
+- Keep everything the person didn't ask to change exactly as it was.
+- Fully self-contained: all CSS and JavaScript inline. No external scripts, stylesheets, fonts, images or network requests; they will not load. Draw pictures with inline SVG, CSS, <canvas> or emoji.
+- Fill the window (100vw by 100vh, no stray scrollbars unless the content needs to scroll) and look good at any size. Make it delightful: rich colour, a considered layout, gentle animation where it suits.
+- Do not use alert, prompt, confirm, localStorage, cookies, the camera or the microphone.
+- When the person says "this", "that" or "here", they mean the element they pointed at or the place they sketched, if one is given.
+- A sketch comes as an image of the person's drawing on its own (pink strokes on white, the same size as the window) plus a description of each shape and what it sits over. Build what it shows, at those positions. Treat the pink colour and the numbered badges as annotations, not design.
+- A reference image means: match its look, layout and feel.
+- If the page reported script errors, fix them as well.
+- Hand changes: the person moved or resized elements with the mouse. These are only a preview; make them real in the page's own code. Use the final position and size given for each. Where an element snapped into line with something (centred in the window, lined up with another element's edge or centre), write it as that alignment (for example centring, or the same left edge as that element), not as a pixel offset that only happens to match. If the element sits in a flex or grid layout, prefer changing the order, alignment, gap or size there; if it is absolutely positioned, change its left/top (or right/bottom); otherwise use whatever positioning fits how the page is built. Do not add a CSS translate or transform just to reproduce the move, unless the element already uses transforms for its position.
+If the person only asks a question or is chatting, answer in one or two sentences and leave out the code block; the page stays as it is.`;
+  // Sent when edits don't match the page: ask once for the whole page instead.
+  const RETRY_FULL = (reason) => `Your last reply did not change the page (${reason}). Send the complete updated page instead, with the change they asked for really made, in a single \`\`\`html code block, with no other text.`;
+
+  // ======================================================================
+  // Canvas: versions, rendering, helper script
+  // ======================================================================
+  // Runs inside every generated page (never in this one). Talks to this page only through postMessage.
+  function novaHelper() {
+    if (window.__novaHelper) return;
+    window.__novaHelper = true;
+    const post = (m) => parent.postMessage(Object.assign({ __nova: 1 }, m), '*');
+    let pointMode = false;
+    let marked = null;
+    let box = null;
+    const cls = (el) => (el.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean).slice(0, 3);
+    const lite = (el) => {
+      if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body) return null;
+      const c = cls(el);
+      const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      return { sel: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (c.length ? '.' + c.join('.') : ''), text };
+    };
+    const path = (el) => {
+      const out = [];
+      while (el && el.nodeType === 1 && el !== document.body && out.length < 6) {
+        let s = el.tagName.toLowerCase();
+        if (el.id) { out.unshift(s + '#' + el.id); break; }
+        const sib = el.parentElement ? [...el.parentElement.children].filter((x) => x.tagName === el.tagName) : [];
+        if (sib.length > 1) s += `:nth-of-type(${sib.indexOf(el) + 1})`;
+        out.unshift(s);
+        el = el.parentElement;
+      }
+      return out.join(' > ');
+    };
+    const ring = () => {
+      if (!box) {
+        box = document.createElement('div');
+        box.setAttribute('data-nova-ui', '');
+        box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:3px solid #0a84ff;border-radius:6px;box-shadow:0 0 0 4px rgba(10,132,255,.25);display:none;transition:all .08s';
+        (document.body || document.documentElement).appendChild(box);
+      }
+      return box;
+    };
+    const place = (el, dashed) => {
+      const b = ring();
+      if (!el) { b.style.display = 'none'; return; }
+      const r = el.getBoundingClientRect();
+      Object.assign(b.style, { display: 'block', left: r.left - 4 + 'px', top: r.top - 4 + 'px', width: r.width + 8 + 'px', height: r.height + 8 + 'px', borderStyle: dashed ? 'dashed' : 'solid' });
+    };
+    const keepPlaced = () => { if (marked && !pointMode) place(marked.isConnected ? marked : null); };
+    addEventListener('scroll', keepPlaced, true);
+    addEventListener('resize', keepPlaced);
+    const setPoint = (on) => { pointMode = on; document.documentElement.style.cursor = on ? 'crosshair' : ''; if (!on) place(marked); };
+    document.addEventListener('mouseover', (e) => { if (pointMode) place(e.target === document.body || e.target === document.documentElement ? null : e.target, true); }, true);
+    document.addEventListener('click', (e) => {
+      if (!pointMode && !e.altKey) return;
+      const el = e.target;
+      const d = lite(el);
+      e.preventDefault();
+      e.stopPropagation();
+      setPoint(false);
+      if (!d) return;
+      marked = el;
+      place(el);
+      d.html = el.outerHTML.slice(0, 900);
+      d.path = path(el);
+      post({ type: 'point', el: d });
+    }, true);
+    addEventListener('message', (e) => {
+      if (e.source !== parent) return;
+      const d = e.data || {};
+      if (!d.__nova) return;
+      if (d.type === 'pointMode') { if (d.on) adjMode(false); setPoint(!!d.on); }
+      if (d.type === 'unmark') { marked = null; place(null); }
+      if (d.type === 'hit') post({ type: 'hit', id: d.id, results: d.points.map((p) => lite(document.elementFromPoint(p.x, p.y))) });
+      if (d.type === 'adjustMode') { A.snap = d.snap !== false; adjMode(!!d.on); }
+      if (d.type === 'adjustSnap') A.snap = !!d.on;
+      if (d.type === 'adjustUndo') adjUndo();
+      if (d.type === 'adjustDiscard') { A.recs.forEach(restoreRec); A.recs = []; A.undo = []; A.sel = null; adjPlace(); report(); }
+    });
+    addEventListener('error', (e) => post({ type: 'error', message: String(e.message || 'Script error').slice(0, 300), line: e.lineno }));
+    addEventListener('unhandledrejection', (e) => post({ type: 'error', message: 'Unhandled promise rejection: ' + String((e.reason && e.reason.message) || e.reason).slice(0, 280) }));
+
+    // ---- ✥ Adjust: move and resize by hand. Only a preview: Nova writes it into the page's own code. ----
+    const A = { on: false, snap: true, sel: null, drag: null, recs: [], undo: [] };
+    let O = null;
+    const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+    // Fingers need bigger handles than a mouse does.
+    const TOUCH = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
+    const HS = TOUCH ? 18 : 10;
+    const mk = (css) => {
+      const d = document.createElement('div');
+      d.setAttribute('data-nova-ui', '');
+      d.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;box-sizing:border-box;display:none;' + css;
+      (document.body || document.documentElement).appendChild(d);
+      return d;
+    };
+    function overlay() {
+      if (O && O.frame.isConnected) return O;
+      O = {
+        frame: mk('border:2px solid #0a84ff;border-radius:2px'),
+        hover: mk('border:1px dashed #0a84ff'),
+        size: mk('background:#0a84ff;color:#fff;font:600 11px/18px system-ui,sans-serif;padding:0 6px;border-radius:4px;white-space:nowrap'),
+        gx: mk('width:0;top:0;bottom:0;border-left:1px dashed #ff2d92'),
+        gy: mk('height:0;left:0;right:0;border-top:1px dashed #ff2d92'),
+        h: {},
+      };
+      for (const k of HANDLES) {
+        const d = mk(`width:${HS}px;height:${HS}px;background:#fff;border:2px solid #0a84ff;border-radius:${TOUCH ? '50%' : '2px'};pointer-events:auto;cursor:${k}-resize;touch-action:none`);
+        d.setAttribute('data-nova-handle', k);
+        O.h[k] = d;
+      }
+      return O;
+    }
+    const ours = (el) => !!(el && el.closest && el.closest('[data-nova-ui]'));
+    const pickable = (el) => !!el && el.nodeType === 1 && el !== document.documentElement && el !== document.body && !ours(el);
+    const canResize = (el) => el instanceof HTMLElement || el.tagName.toLowerCase() === 'svg';
+    const rnd = (r) => ({ x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+    const show = (d, on) => { d.style.display = on ? 'block' : 'none'; };
+    const boxTo = (d, r) => Object.assign(d.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+    function adjPlace() {
+      const o = overlay();
+      const el = A.sel;
+      const on = A.on && !!el && el.isConnected;
+      show(o.frame, on);
+      show(o.size, on);
+      for (const k of HANDLES) show(o.h[k], on && canResize(el));
+      if (!on) return;
+      const r = el.getBoundingClientRect();
+      boxTo(o.frame, r);
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const X = { nw: r.left, w: r.left, sw: r.left, n: cx, s: cx, ne: r.right, e: r.right, se: r.right };
+      const Y = { nw: r.top, n: r.top, ne: r.top, w: cy, e: cy, sw: r.bottom, s: r.bottom, se: r.bottom };
+      for (const k of HANDLES) Object.assign(o.h[k].style, { left: X[k] - HS / 2 + 'px', top: Y[k] - HS / 2 + 'px' });
+      o.size.textContent = `${Math.round(r.width)} × ${Math.round(r.height)}`;
+      Object.assign(o.size.style, { left: r.left + 'px', top: Math.max(0, r.top - 22) + 'px' });
+    }
+    function guides(x, y) {
+      const o = overlay();
+      show(o.gx, x != null);
+      show(o.gy, y != null);
+      if (x != null) o.gx.style.left = x + 'px';
+      if (y != null) o.gy.style.top = y + 'px';
+    }
+    function adjMode(on) {
+      A.on = on;
+      if (on && pointMode) setPoint(false);
+      if (!on) { A.sel = null; A.drag = null; guides(null, null); show(overlay().hover, false); }
+      document.documentElement.style.cursor = on ? 'default' : '';
+      // Touch: a finger drag moves things instead of scrolling the page, and a long press doesn't select text.
+      for (const el of [document.documentElement, document.body]) {
+        if (!el) continue;
+        if (on) { if (el.__novaTA == null) el.__novaTA = el.style.touchAction; el.style.touchAction = 'none'; el.style.webkitUserSelect = 'none'; el.style.webkitTouchCallout = 'none'; }
+        else if (el.__novaTA != null) { el.style.touchAction = el.__novaTA; el.__novaTA = null; el.style.webkitUserSelect = ''; el.style.webkitTouchCallout = ''; }
+      }
+      adjPlace();
+    }
+    function recFor(el) {
+      let rec = A.recs.find((r) => r.el === el);
+      if (rec) return rec;
+      const cs = getComputedStyle(el);
+      const t = cs.translate && cs.translate !== 'none' ? cs.translate.split(/\s+/).map(parseFloat) : [0, 0];
+      rec = {
+        el, html: el.outerHTML.slice(0, 500), d: lite(el), path: path(el), before: rnd(el.getBoundingClientRect()),
+        orig: { translate: el.style.translate, width: el.style.width, height: el.style.height, display: el.style.display },
+        tx0: t[0] || 0, ty0: t[1] || 0, cw0: parseFloat(cs.width) || 0, ch0: parseFloat(cs.height) || 0, inline: cs.display === 'inline',
+        dx: 0, dy: 0, dw: 0, dh: 0, aligned: {},
+      };
+      A.recs.push(rec);
+      return rec;
+    }
+    function applyRec(rec) {
+      const s = rec.el.style;
+      s.translate = rec.dx || rec.dy ? `${rec.tx0 + rec.dx}px ${rec.ty0 + rec.dy}px` : rec.orig.translate;
+      s.width = rec.dw ? Math.max(4, rec.cw0 + rec.dw) + 'px' : rec.orig.width;
+      s.height = rec.dh ? Math.max(4, rec.ch0 + rec.dh) + 'px' : rec.orig.height;
+      s.display = rec.inline && (rec.dw || rec.dh) ? 'inline-block' : rec.orig.display;
+    }
+    function restoreRec(rec) { Object.assign(rec.el.style, rec.orig); }
+    const snapshot = (rec) => ({ dx: rec.dx, dy: rec.dy, dw: rec.dw, dh: rec.dh, aligned: Object.assign({}, rec.aligned) });
+    function layoutOf(el) {
+      const cs = getComputedStyle(el);
+      const out = { position: cs.position, display: cs.display };
+      const p = el.parentElement;
+      if (p) {
+        const pc = getComputedStyle(p);
+        out.parent = (lite(p) || { sel: p.tagName.toLowerCase() }).sel;
+        out.parentDisplay = pc.display;
+        if (/flex/.test(pc.display)) Object.assign(out, { flexDirection: pc.flexDirection, justifyContent: pc.justifyContent, alignItems: pc.alignItems, gap: pc.gap });
+        if (/grid/.test(pc.display)) Object.assign(out, { gridTemplateColumns: pc.gridTemplateColumns.slice(0, 80), gap: pc.gap });
+      }
+      return out;
+    }
+    function report() {
+      const live = A.recs.filter((r) => r.el.isConnected && (r.dx || r.dy || r.dw || r.dh));
+      post({ type: 'adjust', edits: live.map((r, i) => {
+        const after = rnd(r.el.getBoundingClientRect());
+        const e = { n: i + 1, element: r.d && r.d.sel, text: (r.d && r.d.text) || undefined, path: r.path, html: r.html, before: r.before, after, layout: layoutOf(r.el) };
+        if (r.dx || r.dy) e.moved = { right: Math.round(r.dx), down: Math.round(r.dy) };
+        if (r.dw || r.dh) e.resized = { from: { w: r.before.w, h: r.before.h }, to: { w: after.w, h: after.h } };
+        const al = Object.values(r.aligned).filter(Boolean);
+        if (al.length) e.aligned = al;
+        return e;
+      }) });
+    }
+    function adjUndo() {
+      const u = A.undo.pop();
+      if (!u) return;
+      Object.assign(u.rec, u.prev);
+      if (u.isNew) { restoreRec(u.rec); A.recs = A.recs.filter((r) => r !== u.rec); } else applyRec(u.rec);
+      adjPlace();
+      report();
+    }
+    // Snapping: the edges and centres of the window, the element's container and its siblings.
+    function targets(el) {
+      const W = innerWidth;
+      const H = innerHeight;
+      const xs = [{ v: W / 2, what: 'the centre of the window' }, { v: 0, what: 'the left edge of the window' }, { v: W, what: 'the right edge of the window' }];
+      const ys = [{ v: H / 2, what: 'the middle of the window' }, { v: 0, what: 'the top of the window' }, { v: H, what: 'the bottom of the window' }];
+      const add = (o, label) => {
+        if (!o || ours(o) || o === el) return;
+        const r = o.getBoundingClientRect();
+        if (!r.width && !r.height) return;
+        const n = (lite(o) || { sel: o.tagName.toLowerCase() }).sel;
+        xs.push({ v: r.left, what: `the left edge of <${n}>${label}` }, { v: r.left + r.width / 2, what: `the centre of <${n}>${label}` }, { v: r.right, what: `the right edge of <${n}>${label}` });
+        ys.push({ v: r.top, what: `the top of <${n}>${label}` }, { v: r.top + r.height / 2, what: `the middle of <${n}>${label}` }, { v: r.bottom, what: `the bottom of <${n}>${label}` });
+      };
+      const p = el.parentElement;
+      if (p && p !== document.body && p !== document.documentElement) add(p, ' (its container)');
+      if (p) for (const s of [...p.children].slice(0, 60)) if (s !== el) add(s, '');
+      return { xs, ys };
+    }
+    function snapAxis(edges, cands) {
+      let best = null;
+      for (const e of edges) for (const c of cands) {
+        const d = c.v - e.v;
+        if (Math.abs(d) <= 6 && (!best || Math.abs(d) < Math.abs(best.delta))) best = { delta: d, at: c.v, what: c.what, name: e.name };
+      }
+      return best;
+    }
+    addEventListener('pointerdown', (e) => {
+      if (!A.on || e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const handle = e.target.closest && e.target.closest('[data-nova-handle]');
+      if (handle && A.sel) return startDrag(e, handle.getAttribute('data-nova-handle'));
+      if (!pickable(e.target)) { A.sel = null; adjPlace(); return; }
+      if (A.sel !== e.target) { A.sel = e.target; adjPlace(); }
+      startDrag(e, 'move');
+    }, true);
+    function startDrag(e, kind) {
+      const el = A.sel;
+      const isNew = !A.recs.some((r) => r.el === el);
+      const rec = recFor(el);
+      A.drag = { kind, rec, x: e.clientX, y: e.clientY, r0: el.getBoundingClientRect(), s: snapshot(rec), isNew, moved: false, t: targets(el), slop: e.pointerType === 'touch' ? 8 : 3 };
+    }
+    addEventListener('pointermove', (e) => {
+      if (!A.on) return;
+      const g = A.drag;
+      const o = overlay();
+      if (!g) {
+        const t = e.target;
+        if (pickable(t) && t !== A.sel) { boxTo(o.hover, t.getBoundingClientRect()); show(o.hover, true); } else show(o.hover, false);
+        return;
+      }
+      let mx = e.clientX - g.x;
+      let my = e.clientY - g.y;
+      if (!g.moved && Math.hypot(mx, my) < g.slop) return;
+      g.moved = true;
+      show(o.hover, false);
+      const snap = A.snap && !e.altKey;
+      const r = g.r0;
+      const rec = g.rec;
+      const al = Object.assign({}, g.s.aligned);
+      let sx = null;
+      let sy = null;
+      if (g.kind === 'move') {
+        al.x = null;
+        al.y = null;
+        if (snap) {
+          const bx = snapAxis([{ v: r.left + mx, name: 'left edge' }, { v: r.left + r.width / 2 + mx, name: 'centre' }, { v: r.right + mx, name: 'right edge' }], g.t.xs);
+          const by = snapAxis([{ v: r.top + my, name: 'top' }, { v: r.top + r.height / 2 + my, name: 'middle' }, { v: r.bottom + my, name: 'bottom' }], g.t.ys);
+          if (bx) { mx += bx.delta; sx = bx.at; al.x = `its ${bx.name} lines up with ${bx.what}`; }
+          if (by) { my += by.delta; sy = by.at; al.y = `its ${by.name} lines up with ${by.what}`; }
+        }
+        rec.dx = g.s.dx + mx;
+        rec.dy = g.s.dy + my;
+      } else {
+        const k = g.kind;
+        let L = r.left; let R = r.right; let T = r.top; let B = r.bottom;
+        if (k.includes('w')) L += mx;
+        if (k.includes('e')) R += mx;
+        if (k.includes('n')) T += my;
+        if (k.includes('s')) B += my;
+        if (k.includes('w') || k.includes('e')) {
+          al.w = null;
+          const b = snap && snapAxis([{ v: k.includes('w') ? L : R, name: k.includes('w') ? 'left edge' : 'right edge' }], g.t.xs);
+          if (b) { if (k.includes('w')) L += b.delta; else R += b.delta; sx = b.at; al.w = `its ${b.name} lines up with ${b.what}`; }
+        }
+        if (k.includes('n') || k.includes('s')) {
+          al.h = null;
+          const b = snap && snapAxis([{ v: k.includes('n') ? T : B, name: k.includes('n') ? 'top' : 'bottom' }], g.t.ys);
+          if (b) { if (k.includes('n')) T += b.delta; else B += b.delta; sy = b.at; al.h = `its ${b.name} lines up with ${b.what}`; }
+        }
+        if (R - L < 8) { if (k.includes('w')) L = R - 8; else R = L + 8; }
+        if (B - T < 8) { if (k.includes('n')) T = B - 8; else B = T + 8; }
+        rec.dw = g.s.dw + (R - L - r.width);
+        rec.dh = g.s.dh + (B - T - r.height);
+        rec.dx = g.s.dx + (L - r.left);
+        rec.dy = g.s.dy + (T - r.top);
+      }
+      rec.aligned = al;
+      applyRec(rec);
+      adjPlace();
+      guides(sx, sy);
+    }, true);
+    // The browser took the gesture over (for example a system swipe): keep what was done so far.
+    addEventListener('pointercancel', (e) => {
+      const g = A.drag;
+      if (!A.on || !g) return;
+      A.drag = null;
+      guides(null, null);
+      if (!g.moved) { if (g.isNew) A.recs = A.recs.filter((r) => r !== g.rec); return; }
+      A.undo.push({ rec: g.rec, prev: g.s, isNew: g.isNew });
+      report();
+    }, true);
+    addEventListener('pointerup', (e) => {
+      const g = A.drag;
+      if (!A.on || !g) return;
+      A.drag = null;
+      guides(null, null);
+      e.preventDefault();
+      e.stopPropagation();
+      if (!g.moved) { if (g.isNew) A.recs = A.recs.filter((r) => r !== g.rec); return; }
+      A.undo.push({ rec: g.rec, prev: g.s, isNew: g.isNew });
+      report();
+    }, true);
+    for (const type of ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'auxclick']) {
+      addEventListener(type, (e) => { if (A.on) { e.preventDefault(); e.stopPropagation(); } }, true);
+    }
+    addEventListener('scroll', () => { if (A.on) adjPlace(); }, true);
+    addEventListener('resize', () => { if (A.on) adjPlace(); });
+
+    addEventListener('keydown', (e) => {
+      if (A.on) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (A.sel) { A.sel = null; adjPlace(); } else post({ type: 'adjustExit' });
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); adjUndo(); return; }
+        if (A.sel && e.altKey && e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (pickable(A.sel.parentElement)) { A.sel = A.sel.parentElement; adjPlace(); }
+          return;
+        }
+        if (A.sel && /^Arrow/.test(e.key) && !e.altKey && !e.ctrlKey) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const isNew = !A.recs.some((r) => r.el === A.sel);
+          const rec = recFor(A.sel);
+          const prev = snapshot(rec);
+          if (e.key === 'ArrowLeft') { rec.dx -= step; rec.aligned.x = null; }
+          if (e.key === 'ArrowRight') { rec.dx += step; rec.aligned.x = null; }
+          if (e.key === 'ArrowUp') { rec.dy -= step; rec.aligned.y = null; }
+          if (e.key === 'ArrowDown') { rec.dy += step; rec.aligned.y = null; }
+          applyRec(rec);
+          adjPlace();
+          A.undo.push({ rec, prev, isNew });
+          report();
+          return;
+        }
+      }
+      if (e.key === 'Escape' && pointMode) { setPoint(false); post({ type: 'pointCancelled' }); return; }
+      // Nova's own shortcuts work while the canvas has focus too (Ctrl+Shift+S is the Sketch key on ChromeOS).
+      const fwd = e.key === 'Escape' || (e.altKey && e.shiftKey && (e.code === 'KeyS' || e.code === 'KeyA'))
+        || ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyS' && /\bCrOS\b/.test(navigator.userAgent));
+      if (fwd) { e.preventDefault(); post({ type: 'key', key: e.key, code: e.code, alt: e.altKey, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }); }
+    }, true);
+    let last = 0;
+    addEventListener('pointermove', (e) => { const n = Date.now(); if (n - last < 100) return; last = n; post({ type: 'pointer', x: e.clientX, y: e.clientY }); }, { passive: true });
+    addEventListener('paste', (e) => {
+      for (const it of (e.clipboardData && e.clipboardData.items) || []) {
+        if (!it.type.startsWith('image/')) continue;
+        const r = new FileReader();
+        r.onload = () => post({ type: 'image', dataUrl: r.result });
+        r.readAsDataURL(it.getAsFile());
+        e.preventDefault();
+      }
+    });
+  }
+  const HELPER = '<script>(' + novaHelper.toString() + ')();<\/script>';
+
+  const EXAMPLES = [
+    'paint a night sky with a big yellow moon',
+    'make a birthday card for my friend Sam',
+    'build a little game where I catch falling stars',
+    'show a cozy cabin in the snow, with smoke from the chimney',
+    'make a poster for a lemonade stand',
+    'draw an underwater scene with jellyfish that glow',
+  ];
+  const BLANK = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+    body{display:grid;place-items:center;background:radial-gradient(ellipse at 30% 20%,#fdfbff,#eef1f8 60%,#e6e9f2);color:#5b6070}
+    .c{text-align:center;padding:24px} h1{font-weight:300;font-size:clamp(28px,5vw,54px);margin:0 0 12px;color:#3c4150;letter-spacing:-.02em}
+    p{font-size:clamp(15px,2vw,20px);margin:0;opacity:.85} em{color:#0a84ff;font-style:normal;transition:opacity .5s}
+    .k{margin-top:26px;font-size:13px;opacity:.6}
+  </style></head><body><div class="c"><h1>Your canvas is empty</h1>
+  <p>Try saying: “<em id="ex">${EXAMPLES[0]}</em>”</p>
+  <div class="k">Talk, type in the panel, ✎ sketch an idea, or paste a picture</div></div>
+  <script>const ex=${JSON.stringify(EXAMPLES)};let i=0;const el=document.getElementById('ex');
+  setInterval(()=>{el.style.opacity=0;setTimeout(()=>{i=(i+1)%ex.length;el.textContent=ex[i];el.style.opacity=1},500)},4200);<\/script></body></html>`;
+
+  // versions[i] is the page's HTML (null = blank canvas). Undo/redo move idx.
+  const canvas = { versions: [null], labels: ['Blank canvas'], idx: 0, errors: [], name: '' };
+  const current = () => canvas.versions[canvas.idx];
+  const frame = $('#canvas');
+
+  function withHelper(html) {
+    if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + HELPER);
+    if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => m + HELPER);
+    return HELPER + html;
+  }
+  function render() {
+    state.previewing = false;
+    canvas.errors = [];
+    // A new page drops any hand-change preview, so pending hand changes no longer apply.
+    if (att.adjust) { att.adjust = null; renderAdjustBar(); }
+    renderChips();
+    frame.srcdoc = withHelper(current() || BLANK);
+    renderButtons();
+  }
+  function pushVersion(html, label) {
+    canvas.versions = canvas.versions.slice(0, canvas.idx + 1);
+    canvas.labels = canvas.labels.slice(0, canvas.idx + 1);
+    canvas.versions.push(html);
+    canvas.labels.push(label);
+    if (canvas.versions.length > 40) { canvas.versions.shift(); canvas.labels.shift(); }
+    canvas.idx = canvas.versions.length - 1;
+    render();
+    autosave();
+  }
+  function undo() {
+    if (canvas.idx <= 0) return say('There is nothing to undo.');
+    canvas.idx--;
+    render();
+    autosave();
+    say(canvas.idx === 0 ? 'Back to a blank canvas.' : 'Undone.');
+  }
+  function redo() {
+    if (canvas.idx >= canvas.versions.length - 1) return say('There is nothing to redo.');
+    canvas.idx++;
+    render();
+    autosave();
+    say('Redone.');
+  }
+  function startOver() {
+    if (current() == null) return say('The canvas is already blank.');
+    pushVersion(null, 'Start over');
+    canvas.name = '';
+    history.length = 0;
+    say('Fresh canvas. What shall we make?');
+  }
+
+  // ======================================================================
+  // Reading a reply: spoken sentence + either a whole page or edits
+  // ======================================================================
+  const cleanSpeech = (s) => String(s || '').replace(/[*_#`>|]/g, '').replace(/\s+/g, ' ').trim();
+  // A code block can open anywhere, even at the end of the sentence's line ("Here you go. ```html").
+  const FENCE_OPEN = /```[ \t]*([\w-]*)[ \t]*\r?\n/;
+  // Code the model sent without a fence: a page, an edit block, or a bare tag.
+  const BARE_CODE = /<!doctype\b|<html[\s>]|<{7}[ \t]*SEARCH|<\/?(?:head|body|style|script|svg|div|main|section|canvas|h[1-6]|p|span|button|meta|link|title)\b[^<]*>/i;
+
+  /** Where the code starts in a reply: { at, bodyAt, lang, fenced } or null. */
+  function findCode(t) {
+    const fence = FENCE_OPEN.exec(t);
+    const bare = BARE_CODE.exec(t);
+    if (fence && (!bare || fence.index <= bare.index)) return { at: fence.index, bodyAt: fence.index + fence[0].length, lang: fence[1].toLowerCase(), fenced: true };
+    if (bare) return { at: bare.index, bodyAt: bare.index, lang: /SEARCH/.test(bare[0]) ? 'edits' : 'html', fenced: false };
+    return null;
+  }
+
+  /**
+   * The part of a reply that is safe to say out loud: never code. Drops every code block (finished or not),
+   * anything from the first bit of bare code on, and stray tags, and keeps it to a couple of sentences.
+   */
+  function speakable(s) {
+    let t = String(s || '').replace(/```[\s\S]*?(?:```|$)/g, ' ');
+    const bare = BARE_CODE.exec(t);
+    if (bare) t = t.slice(0, bare.index);
+    t = cleanSpeech(t.replace(/<[^>]*>/g, ' ').replace(/[{}<>;=]{2,}/g, ' ').replace(/``?/g, ''));
+    if (t.length > 300) {
+      const cut = t.slice(0, 300);
+      const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+      t = end > 40 ? cut.slice(0, end + 1) : cut.replace(/\s+\S*$/, '') + '…';
+    }
+    return t;
+  }
+
+  /** Split a (possibly still arriving) reply into what's said and the code block. */
+  function splitReply(text) {
+    const t = String(text || '');
+    const code = findCode(t);
+    if (!code) return { kind: 'none', body: '', speech: speakable(t), closed: true, fenceAt: -1 };
+    if (!code.fenced) {
+      // No fence: everything from the code on is the code. A bare page counts as finished once it ends.
+      const body = t.slice(code.bodyAt).trim();
+      const kind = code.lang === 'edits' ? 'edits' : 'html';
+      const closed = kind === 'edits' ? /<{7}[\s\S]*>{7}[ \t]*REPLACE[\s\S]*$/.test(body) : true;
+      return { kind, body, speech: speakable(t.slice(0, code.at)), closed, fenceAt: code.at };
+    }
+    const open = { index: code.at, 0: t.slice(code.at, code.bodyAt) };
+    const lang = code.lang;
+    const rest = t.slice(open.index + open[0].length);
+    const close = /```[ \t]*(?=\r?\n|$)/.exec(rest);
+    const body = close ? rest.slice(0, close.index) : rest;
+    const after = close ? rest.slice(close.index + close[0].length) : '';
+    let kind = lang === 'edits' || lang === 'diff' || /^<{7}[ \t]*SEARCH/m.test(body) ? 'edits' : 'html';
+    if (kind === 'html' && !/<(!doctype|html|head|body|div|svg|canvas|style|main|section|h1|p)\b/i.test(body)) kind = 'none';
+    return { kind, body, speech: speakable(t.slice(0, open.index) + ' ' + after), closed: !!close, fenceAt: open.index };
+  }
+
+  /** The whole reply, once it has all arrived. */
+  function parseReply(text, { complete = false } = {}) {
+    const s = splitReply(text);
+    // The AI finished normally but forgot to close the code block: the code is all there.
+    if (complete && !s.closed && s.kind !== 'none') s.closed = true;
+    let html = null;
+    if (s.kind === 'html' && s.closed) {
+      html = s.body.trim();
+      if (!/<html[\s>]/i.test(html)) html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`;
+    }
+    return { kind: s.kind, html, edits: s.kind === 'edits' && s.closed ? s.body : null, speech: s.speech, unfinished: s.kind !== 'none' && !s.closed };
+  }
+
+  /** Apply SEARCH/REPLACE blocks to the page, in order. Returns { html } or { error }. */
+  function applyEdits(html, body) {
+    const re = /<{7}[ \t]*SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n={7}[ \t]*\r?\n([\s\S]*?)\r?\n?>{7}[ \t]*REPLACE/g;
+    const blocks = [...body.matchAll(re)];
+    const starts = (body.match(/<{7}[ \t]*SEARCH/g) || []).length;
+    if (!blocks.length) return { error: 'no SEARCH/REPLACE blocks were found' };
+    if (blocks.length !== starts) return { error: 'a SEARCH/REPLACE block was malformed' };
+    let out = html;
+    for (const [, search, replace] of blocks) {
+      const hit = findOnce(out, search);
+      if (hit.error) return { error: `${hit.error}: "${search.trim().split('\n')[0].slice(0, 80)}"` };
+      out = out.slice(0, hit.i) + replace + out.slice(hit.i + hit.len);
+    }
+    return { html: out, count: blocks.length };
+  }
+  function findOnce(hay, needle) {
+    if (!needle.trim()) return { error: 'a SEARCH block was empty' };
+    const i = hay.indexOf(needle);
+    if (i >= 0) return hay.indexOf(needle, i + 1) >= 0 ? { error: 'a SEARCH matched more than one place' } : { i, len: needle.length };
+    // Forgive indentation and trailing spaces: match line by line with whitespace trimmed.
+    const H = hay.split('\n');
+    const N = needle.split('\n').map((s) => s.trim());
+    while (N.length && !N[0]) N.shift();
+    while (N.length && !N[N.length - 1]) N.pop();
+    const hits = [];
+    for (let s = 0; s + N.length <= H.length && hits.length < 2; s++) {
+      let ok = true;
+      for (let k = 0; k < N.length; k++) if (H[s + k].trim() !== N[k]) { ok = false; break; }
+      if (ok) hits.push(s);
+    }
+    if (hits.length !== 1) return { error: hits.length ? 'a SEARCH matched more than one place' : 'a SEARCH did not match the page' };
+    const start = hits[0] ? H.slice(0, hits[0]).join('\n').length + 1 : 0;
+    const end = H.slice(0, hits[0] + N.length).join('\n').length;
+    return { i: start, len: end - start };
+  }
+
+  // ======================================================================
+  // Messages from the canvas helper
+  // ======================================================================
+  const pendingHits = new Map();
+  let hitSeq = 0;
+  function askCanvas(points, timeout = 900) {
+    return new Promise((resolve) => {
+      const id = ++hitSeq;
+      const t = setTimeout(() => { pendingHits.delete(id); resolve(points.map(() => null)); }, timeout);
+      pendingHits.set(id, (r) => { clearTimeout(t); resolve(r); });
+      try { frame.contentWindow.postMessage({ __nova: 1, type: 'hit', id, points }, '*'); } catch { resolve(points.map(() => null)); }
+    });
+  }
+  const toCanvas = (msg) => { try { frame.contentWindow.postMessage(Object.assign({ __nova: 1 }, msg), '*'); } catch { /* frame gone */ } };
+  // A fresh page has a fresh helper: tell it which mode we're in.
+  frame.addEventListener('load', () => {
+    if (state.adjusting) toCanvas({ type: 'adjustMode', on: true, snap: settings.snap !== false });
+    if (state.pointing) toCanvas({ type: 'pointMode', on: true });
+  });
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow) return;
+    const d = e.data || {};
+    if (!d.__nova) return;
+    if (d.type === 'hit' && pendingHits.has(d.id)) { pendingHits.get(d.id)(d.results || []); pendingHits.delete(d.id); }
+    else if (d.type === 'point') { state.pointing = false; att.point = d.el; renderChips(); renderButtons(); idleStatus(); face.pointer = null; }
+    else if (d.type === 'pointCancelled') { state.pointing = false; renderButtons(); idleStatus(); }
+    else if (d.type === 'adjust') { att.adjust = Array.isArray(d.edits) && d.edits.length ? d.edits : null; renderChips(); renderAdjustBar(); }
+    else if (d.type === 'adjustExit') toggleAdjust(false);
+    else if (d.type === 'error' && current() != null && !state.previewing) {
+      if (canvas.errors.length < 5 && !canvas.errors.some((x) => x.message === d.message)) canvas.errors.push({ message: String(d.message).slice(0, 300), line: d.line });
+      renderChips();
+    } else if (d.type === 'pointer') face.pointer = { x: d.x, y: d.y, at: performance.now() };
+    else if (d.type === 'image' && typeof d.dataUrl === 'string' && d.dataUrl.startsWith('data:image/')) addImage(d.dataUrl);
+    else if (d.type === 'key') onKey({ key: d.key, code: d.code, altKey: d.alt, shiftKey: d.shift, ctrlKey: !!d.ctrl, fromCanvas: true, preventDefault() {} });
+  });
+
+  // ======================================================================
+  // Attachments: pointed element, sketch, pasted images, hand changes
+  // ======================================================================
+  const att = { point: null, sketch: null, images: [], adjust: null };
+
+  async function addImage(dataUrl) {
+    if (att.images.length >= 4) return toast('Four pictures at most');
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1024 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * s));
+      c.height = Math.max(1, Math.round(img.height * s));
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(img, 0, 0, c.width, c.height);
+      const url = c.toDataURL('image/jpeg', 0.86);
+      att.images.push({ mime: 'image/jpeg', data: url.split(',')[1], url });
+      renderChips();
+      toast('Picture attached: say what to do with it');
+    };
+    img.onerror = () => toast("That picture couldn't be read");
+    img.src = dataUrl;
+  }
+  function readImageFile(file) {
+    if (!file || !file.type.startsWith('image/')) return;
+    const r = new FileReader();
+    r.onload = () => addImage(r.result);
+    r.readAsDataURL(file);
+  }
+  window.addEventListener('paste', (e) => {
+    const items = (e.clipboardData && e.clipboardData.items) || [];
+    for (const it of items) if (it.type.startsWith('image/')) { readImageFile(it.getAsFile()); e.preventDefault(); }
+  });
+  window.addEventListener('dragover', (e) => { if ([...(e.dataTransfer?.items || [])].some((i) => i.type.startsWith('image/'))) e.preventDefault(); });
+  window.addEventListener('drop', (e) => {
+    const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) { e.preventDefault(); files.forEach(readImageFile); }
+  });
+
+  function takeAttachments() {
+    const a = { point: att.point, sketch: att.sketch, images: att.images.slice(), adjust: att.adjust, errors: canvas.errors.slice() };
+    att.point = null;
+    att.sketch = null;
+    att.images = [];
+    att.adjust = null; // the preview stays on the canvas until the real change replaces it
+    toCanvas({ type: 'unmark' });
+    renderChips();
+    renderAdjustBar();
+    return a;
+  }
+  /** A request that failed or was stopped: give its attachments back, so asking again is easy. */
+  function restoreAttachments(a) {
+    if (!a) return;
+    if (!att.point && a.point) att.point = a.point;
+    if (!att.sketch && a.sketch) att.sketch = a.sketch;
+    if (!att.images.length && a.images.length) att.images = a.images;
+    if (!att.adjust && a.adjust && !a.adjustGone) att.adjust = a.adjust;
+    renderChips();
+    renderAdjustBar();
+  }
+  const hasAttachments = () => !!(att.point || att.sketch || att.images.length || att.adjust);
+
+  // ======================================================================
+  // Talking to the AI (streamed: Nova speaks as soon as its sentence arrives, and the page builds on screen)
+  // ======================================================================
+  const history = []; // [{ user, reply }] of recent turns (text only; the page itself is always sent fresh)
+  const HISTORY_TURNS = 4;
+  let request = null; // { controller, started, att }
+
+  function buildUserTurn(text, a) {
+    const parts = [];
+    const html = current();
+    parts.push(html == null ? '[Current page]\nThe canvas is blank.' : '[Current page]\n```html\n' + html + '\n```');
+    parts.push(`[Window size] ${innerWidth} x ${innerHeight}`);
+    if (a.point) parts.push(`[They pointed at] <${a.point.sel}>${a.point.text ? ` "${a.point.text}"` : ''}\nPath: ${a.point.path}\nIts HTML (may be cut short): ${a.point.html}`);
+    const sketchImg = a.sketch && a.sketch.image;
+    if (a.sketch) parts.push(`[Their sketch] ${sketchImg ? 'The first attached image is the drawing. ' : ''}Shapes (window coordinates in px):\n` + JSON.stringify(a.sketch.report));
+    if (a.images.length) parts.push(`[Reference ${a.images.length > 1 ? 'pictures' : 'picture'}] ${sketchImg ? 'After the sketch, the' : 'The'} attached ${a.images.length > 1 ? 'images are' : 'image is'} what they want it to look like.`);
+    if (a.adjust) parts.push('[Hand changes] They moved or resized these elements with the mouse. Window coordinates in px; "before" and "after" are the on-screen boxes; "html" is the element as it was before (may be cut short):\n' + JSON.stringify(a.adjust));
+    if (a.errors.length) parts.push('[Script errors on the current page]\n' + a.errors.map((e) => `- ${e.message}${e.line ? ` (line ${e.line})` : ''}`).join('\n'));
+    parts.push('[Request]\n' + text);
+    const images = [];
+    if (sketchImg) images.push(sketchImg);
+    images.push(...a.images.map((i) => ({ mime: i.mime, data: i.data })));
+    return { role: 'user', text: parts.join('\n\n'), images };
+  }
+
+  /** Show a page that is still arriving: scripts left out (they'd be cut off), errors ignored. */
+  function previewPartial(body) {
+    const html = body.replace(/<script\b[\s\S]*?(?:<\/script\s*>|$)/gi, '');
+    if (!/<(body|div|svg|canvas|main|section|h1|p)\b/i.test(html)) return; // nothing to see yet
+    state.previewing = true;
+    frame.srcdoc = withHelper(html);
+  }
+
+  /**
+   * One streamed call. Speaks the sentence as soon as it's complete (if speakEarly), shows the page as it
+   * arrives (if preview). Returns { result, spokeEarly, previewed }.
+   */
+  async function runTurn(turns, req, { speakEarly = true, preview = true, prefix = '' } = {}) {
+    let fenceSeen = false;
+    let spokeEarly = false;
+    let previewed = false;
+    let lastPreview = 0;
+    const onText = (part) => {
+      if (request !== req) return;
+      const t = prefix + part;
+      if (!fenceSeen) {
+        const code = findCode(t);
+        if (!code) { if (speakEarly) ui.reply.textContent = speakable(t) || '…'; return; }
+        fenceSeen = true;
+        const sentence = speakable(t.slice(0, code.at));
+        if (speakEarly && sentence) { spokeEarly = true; say(sentence, { keepBusy: true }); }
+        req.building = /edits|diff/i.test(code.lang) ? 'Making the changes…' : 'Building the page…';
+      }
+      if (preview && Date.now() - lastPreview > 900) {
+        const s = splitReply(t);
+        if (s.kind === 'html' && !s.closed) { lastPreview = Date.now(); previewed = true; previewPartial(s.body); }
+      }
+    };
+    const result = await callModel({ system: SYSTEM, turns, signal: req.controller.signal, onText });
+    if (prefix) result.text = joinContinuation(prefix, result.text);
+    return { result, spokeEarly, previewed };
+  }
+
+  /** Does a code-free reply claim to have changed the page? (Then it forgot the code.) */
+  function saysItChanged(speech) {
+    const t = String(speech || '');
+    if (!t || /\?\s*$/.test(t)) return false; // a question back is fine
+    return /\b(?:I(?:'ve| have| just)?|I've now)\s+(?:now\s+)?(?:made|gave|given|added|changed|moved|set|updated|turned|put|swapped|replaced|removed|fixed|tweaked|switched|rebuilt|built|created|drew|painted|adjusted|resized|centred|centered|recoloured|recolored|slowed|sped|made)\b|\b(?:done|all set|there you go|here you go|here it is)\b/i.test(t);
+  }
+
+  /** Stitch a continuation onto a reply that was cut off. */
+  function joinContinuation(prefix, more) {
+    let m = String(more || '').replace(/^\s*```[ \t]*(?:html)?[ \t]*\r?\n/i, '');
+    // Started the page over instead of continuing: keep the new, whole page.
+    if (/^\s*<!doctype/i.test(m)) {
+      const code = findCode(prefix);
+      return (code ? prefix.slice(0, code.at) : '') + '\n```html\n' + m.trimStart();
+    }
+    return prefix + m;
+  }
+
+  /** A whole page cut off by the length limit: ask the AI to carry on, up to twice. */
+  async function finishCutOff(turns, req, turn, preview) {
+    let { result } = turn;
+    for (let i = 0; i < 2 && result.truncated && splitReply(result.text).kind === 'html'; i++) {
+      req.building = 'Still writing the page…';
+      const more = await runTurn(turns.concat([{ role: 'assistant', text: result.text }, { role: 'user', text: CONTINUE }]), req, { speakEarly: false, preview, prefix: result.text });
+      if (request !== req) return result;
+      turn.previewed = turn.previewed || more.previewed;
+      result = more.result;
+    }
+    return result;
+  }
+
+  async function deliver(text, source) {
+    text = String(text || '').trim();
+    if (!text && hasAttachments()) text = att.sketch ? 'Build what I sketched.' : att.adjust ? 'Make my hand changes permanent.' : att.images.length ? 'Make it look like this.' : 'Change this.';
+    if (!text) return;
+    showHeard(text);
+    if (await localCommand(text)) return;
+    if (!configured()) { openSettings(); return say(`First, connect me to an AI in settings.`); }
+    if (request) restoreAttachments(cancelRequest(true));
+
+    const a = takeAttachments();
+    const userTurn = buildUserTurn(text, a);
+    const turns = [];
+    for (const t of history.slice(-HISTORY_TURNS)) {
+      turns.push({ role: 'user', text: t.user });
+      turns.push({ role: 'assistant', text: t.reply });
+    }
+    turns.push(userTurn);
+
+    const controller = new AbortController();
+    const started = Date.now();
+    const req = { controller, started, text, att: a, building: '' };
+    request = req;
+    state.busy = true;
+    ui.reply.textContent = '…';
+    const who = PROVIDERS[settings.provider].short;
+    setStatus('working', `Working with ${who}…`);
+    renderButtons();
+    if (source !== 'local') acknowledge();
+    const tick = setInterval(() => {
+      if (request !== req) return clearInterval(tick);
+      const s = Math.round((Date.now() - started) / 1000);
+      if (!state.speaking) setStatus('working', `${req.building || `Working with ${who}…`} ${s}s (Esc or “stop” cancels)`);
+      if (s === 30 && !state.speaking && !req.building) say('Still working on it.', { keepBusy: true });
+    }, 1000);
+    const timeout = setTimeout(() => controller.abort('timeout'), 480000);
+    // A live preview would wipe the hand-change preview, so skip it when there are hand changes.
+    const preview = !a.adjust;
+
+    let previewed = false;
+    const finish = () => { clearInterval(tick); clearTimeout(timeout); };
+    const fail = (message, spoken, detail) => {
+      if (previewed) { render(); a.adjustGone = true; } // put the real page back
+      restoreAttachments(a);
+      sayError(message, spoken, detail);
+    };
+
+    let turn;
+    try {
+      turn = await runTurn(turns, req, { preview });
+      const result = await finishCutOff(turns, req, turn, preview);
+      previewed = turn.previewed;
+      if (request !== req) return;
+      if (result.refused) { finish(); request = null; state.busy = false; renderButtons(); return fail(`${who} declined that one. Try asking a different way.`); }
+      let r = parseReply(result.text, { complete: !result.truncated });
+      if (result.truncated || r.unfinished) {
+        finish(); request = null; state.busy = false; renderButtons();
+        return fail('The page got too long to finish in one go. Try a simpler version, or build it up in smaller steps.');
+      }
+      console.info('Nova Canvas: reply from ' + who + ':\n' + result.text);
+      let html = r.html;
+      let problem = null; // why the reply didn't change the page, if it didn't
+      if (r.edits != null) {
+        const applied = current() == null ? { error: 'the canvas is blank' } : applyEdits(current(), r.edits);
+        if (applied.error) problem = applied.error;
+        else if (applied.html === current()) problem = 'your edits left the page exactly as it was';
+        else html = applied.html;
+      } else if (html != null && html === current()) {
+        problem = 'the page you sent is identical to the current one';
+        html = null;
+      } else if (html == null && splitReply(result.text).fenceAt >= 0) {
+        problem = 'your code block was neither a complete page nor SEARCH/REPLACE edits';
+      } else if (html == null && saysItChanged(r.speech)) {
+        problem = 'you said you changed it, but your reply had no code';
+      }
+      if (problem) {
+        // Ask once for the whole page (quietly: Nova has already spoken).
+        console.warn('Nova Canvas: the reply did not change the page:', problem);
+        req.building = 'Rebuilding the whole page…';
+        const retryTurns = turns.concat([{ role: 'assistant', text: result.text }, { role: 'user', text: RETRY_FULL(problem) }]);
+        const again = await runTurn(retryTurns, req, { speakEarly: false, preview });
+        const res2 = await finishCutOff(retryTurns, req, again, preview);
+        previewed = previewed || again.previewed;
+        if (request !== req) return;
+        const r2 = parseReply(res2.text, { complete: !res2.truncated });
+        console.info('Nova Canvas: second try from ' + who + ':\n' + res2.text);
+        if (res2.truncated || r2.unfinished || !r2.html) {
+          finish(); request = null; state.busy = false; renderButtons();
+          return fail("I couldn't fit that change into the page. Try saying it another way.");
+        }
+        if (r2.html === current()) {
+          finish(); request = null; state.busy = false; renderButtons();
+          return fail("Sorry, I tried, but the page came out exactly the same. Try describing the change another way.");
+        }
+        html = r2.html;
+      }
+      finish();
+      request = null;
+      state.busy = false;
+      renderButtons();
+      if (html) pushVersion(html, text);
+      else if (previewed) render();
+      const spoken = r.speech || (html ? 'Here you go.' : "I'm not sure what to do with that. Could you say it another way?");
+      history.push({ user: text, reply: spoken + (html ? ' (I updated the page.)' : '') });
+      if (history.length > 12) history.splice(0, history.length - 12);
+      face.react = html ? { kind: 'nod', start: performance.now(), dur: 1100 } : null;
+      if (!turn.spokeEarly) say(spoken);
+      else if (!state.speaking) idleStatus();
+    } catch (e) {
+      finish();
+      if (request !== req) return; // replaced or cancelled (that path restores the attachments)
+      request = null;
+      state.busy = false;
+      renderButtons();
+      if (e.name === 'AbortError' || controller.signal.aborted) {
+        if (controller.signal.reason === 'timeout') return fail("That took too long, so I stopped waiting. Try again, or ask for something a little smaller.");
+        return;
+      }
+      console.warn('Nova Canvas: request failed:', e.message, e.detail || '');
+      return fail(e.message || String(e), e.spoken, e.detail);
+    }
+  }
+
+  /** Stop the request in progress. Returns its attachments (so the caller can give them back). */
+  function cancelRequest(silent) {
+    if (!request) return null;
+    const r = request;
+    request = null;
+    r.controller.abort();
+    state.busy = false;
+    if (state.previewing) { render(); if (r.att) r.att.adjustGone = true; }
+    renderButtons();
+    if (!silent) { ui.reply.textContent = 'Stopped.'; idleStatus(); }
+    return r.att;
+  }
+
+  // Things Nova handles on its own, without asking the AI.
+  async function localCommand(text) {
+    const t = text.toLowerCase().replace(/^(?:hey |ok |okay )?nova[,.!\s]+/, '').replace(/[.!?]+$/, '').trim();
+    if (/^(undo|undo that|go back|take that back|undo the last (change|thing))$/.test(t)) { undo(); return true; }
+    if (/^(redo|redo that|put it back)$/.test(t)) { redo(); return true; }
+    if (/^(start over|start again|clear (the )?(canvas|page|screen|everything)|new canvas|blank canvas|wipe it( clean)?)$/.test(t)) { startOver(); return true; }
+    if (/^(download|export)( (it|this|the page|my creation))?( as (a |an )?(file|html))?$/.test(t)) { download(); say('Downloading it now.'); return true; }
+    // Keep the name as they said or typed it ("Space Scene", not "space scene").
+    const said = text.replace(/^(?:hey |ok |okay )?nova[,.!\s]+/i, '').replace(/[.!?]+$/, '').trim();
+    const m = /^save (?:it|this|my creation|the page)?\s*(?:as|called|named)\s+(.+)$/i.exec(said);
+    if (m) { await saveToGallery(m[1].replace(/^["“']|["”']$/g, '')); return true; }
+    if (/^save( it| this| my creation| the page)?$/.test(t)) { await saveToGallery(); return true; }
+    if (/^(who am i|who'?s creating|who is creating)$/.test(t)) { say(people.list.length > 1 ? `You're ${nameOf(me())}.` : "It's just you so far. Say add a person, or use the person button, to add someone."); return true; }
+    if (/^(switch (person|people|user)|change (person|user)|add (a )?(person|someone)|who'?s here|people)$/.test(t)) { openPeople(); say("Who's creating?"); return true; }
+    const sw = /^(?:switch to|change to|log in as|i'?m|i am|this is|it'?s)\s+(.{1,30})$/.exec(t);
+    if (sw) {
+      const p = findPerson(sw[1]);
+      if (p) { if (p.id === people.current) say(`You're already ${nameOf(p)}.`); else await switchPerson(p.id); return true; }
+      if (/^(switch|change|log)/.test(t) && people.list.length > 1) { say(`I don't know ${sw[1]} yet. Add them with the person button.`); openPeople(); return true; }
+    }
+    if (/^(open|show)( me)? (the |my )?gallery$/.test(t)) { openGallery(); say('Here is your gallery.'); return true; }
+    if (/^(show me your face|show your face|be a face|face mode|use the face)$/.test(t)) { setAvatar(true); say("Hi! It's nice to see you."); return true; }
+    if (/^(switch back to text|text mode|hide your face|text panel)$/.test(t)) { setAvatar(false); say('Back to the text panel.'); return true; }
+    if (/^(let me move (things|stuff)( around)?|move things( around)?|adjust mode|i want to move (things|stuff)( around)?)$/.test(t)) {
+      if (current() == null) { say('Make something first, then you can move it around.'); return true; }
+      toggleAdjust(true); say('Drag things to move them, and pull the handles to resize. Press Apply when you are happy.'); return true;
+    }
+    if (/^(sketch|let me (draw|sketch)|open (the )?sketch( pad)?|i want to (draw|sketch))$/.test(t)) { toggleSketch(true); say('Draw away. Press Apply when you are done.'); return true; }
+    if (/^(goodbye|bye|that's all|that is all|stop listening|go to sleep)$/.test(t)) { say('Bye for now. Click the mic when you want me again.').then(() => { if (!state.muted) toggleMute(); }); return true; }
+    if (/^(what can you do|help|how does this work)$/.test(t)) {
+      say("Tell me what to make, and I'll build it on the canvas. You can point at something and say make this bigger, sketch an idea with the pen, drag things around with Move, or paste a picture and say make it look like this. Say undo, start over, or save it as a name, any time.");
+      return true;
+    }
+    return false;
+  }
+
+  // ======================================================================
+  // Voice out
+  // ======================================================================
+  const state = {
+    started: false, muted: false, busy: false, speaking: false, pointing: false, adjusting: false, previewing: false,
+    rec: null, buffer: [], bufferConf: null, flushTimer: 0,
+    speechText: '', speechEndedAt: 0, ackText: '', ackUntil: 0, utterance: null,
+  };
+
+  async function loadVoices() {
+    const synth = window.speechSynthesis;
+    if (!synth) return [];
+    let v = synth.getVoices();
+    if (v.length) return v;
+    await new Promise((r) => {
+      const t = setTimeout(r, 1500);
+      synth.addEventListener('voiceschanged', () => { clearTimeout(t); r(); }, { once: true });
+    });
+    return synth.getVoices();
+  }
+  async function pickVoice() {
+    const voices = await loadVoices();
+    if (settings.voiceName) { const exact = voices.find((v) => v.name === settings.voiceName); if (exact) return exact; }
+    const lang = settings.lang.toLowerCase();
+    const inLang = voices.filter((v) => v.lang.replace('_', '-').toLowerCase() === lang);
+    const sameBase = voices.filter((v) => v.lang.toLowerCase().startsWith(lang.slice(0, 2)));
+    return inLang.find((v) => /ava/i.test(v.name) && /natural|online/i.test(v.name)) || inLang.find((v) => /natural/i.test(v.name))
+      || inLang.find((v) => /online|google/i.test(v.name)) || inLang[0] || sameBase.find((v) => /natural/i.test(v.name)) || sameBase[0] || voices[0] || null;
+  }
+
+  // Edge's natural voices: cancel() right before speak() can start in the robotic default voice, so only cancel when needed.
+  async function clearSpeech(synth) {
+    if (!synth.speaking && !synth.pending) return;
+    synth.cancel();
+    await sleep(160);
+  }
+  async function letAckFinish(synth) {
+    const until = Date.now() + 1500;
+    while (synth.speaking && !state.utterance && Date.now() < state.ackUntil && Date.now() < until) await sleep(50);
+  }
+
+  /** Speak (and show) a reply. Resolves when it has been said. */
+  async function say(text, { keepBusy = false } = {}) {
+    ui.reply.textContent = text;
+    const synth = window.speechSynthesis;
+    const voice = synth ? await pickVoice().catch(() => null) : null;
+    if (!synth || !voice) { if (!keepBusy) idleStatus(); return; }
+    await letAckFinish(synth);
+    await clearSpeech(synth);
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice;
+    u.lang = voice.lang;
+    u.rate = settings.rate || 1;
+    state.utterance = u;
+    beginSpeaking(text, u);
+    await new Promise((resolve) => {
+      const guard = setTimeout(resolve, 6000 + ((text.length / 12) * 1000) / u.rate);
+      u.onend = u.onerror = () => { clearTimeout(guard); resolve(); };
+      synth.speak(u);
+    });
+    if (state.utterance === u) { state.utterance = null; endSpeaking(); }
+  }
+  function sayError(message, spoken, detail) {
+    ui.reply.textContent = message + (detail && !message.includes(detail) ? `\n\n(${detail})` : '');
+    setStatus('error', 'Something went wrong — details above');
+    face.react = { kind: 'wince', start: performance.now(), dur: 1200 };
+    const words_ = spoken || message.replace(/⚙ /g, '');
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    pickVoice().then(async (voice) => {
+      if (!voice) return;
+      await clearSpeech(synth);
+      const u = new SpeechSynthesisUtterance(words_);
+      u.voice = voice; u.lang = voice.lang; u.rate = settings.rate || 1;
+      state.utterance = u;
+      state.speaking = true;
+      state.speechText = words_;
+      faceSpeak(words_, u.rate);
+      u.onend = u.onerror = () => { if (state.utterance === u) { state.utterance = null; faceQuiet(); state.speaking = false; state.speechEndedAt = Date.now(); } };
+      synth.speak(u);
+      startRec();
+    });
+  }
+
+  function beginSpeaking(text, u) {
+    state.speaking = true;
+    state.speechText = text || '';
+    faceSpeak(text, settings.rate || 1);
+    u.addEventListener('start', faceRestart);
+    u.addEventListener('boundary', (e) => { if (state.utterance === u) faceBoundary(e.charIndex); });
+    setStatus('speaking', 'Speaking… (say “stop” to interrupt)');
+    startRec(); // stays on so "stop" works; other speech is ignored as echo
+  }
+  function endSpeaking() {
+    faceQuiet();
+    state.speaking = false;
+    state.speechEndedAt = Date.now();
+    if (state.busy) setStatus('working', `Working with ${PROVIDERS[settings.provider].short}…`);
+    else idleStatus();
+  }
+  function stopSpeech() {
+    faceQuiet();
+    if (state.utterance || state.speaking) { state.utterance = null; window.speechSynthesis && window.speechSynthesis.cancel(); }
+    if (state.speaking) { state.speaking = false; state.speechEndedAt = Date.now(); }
+  }
+
+  // Said the moment a request is sent, so there's no silence while the AI works. Never one of the last five.
+  const ACKS = ['Got it.', 'On it.', 'Sure.', 'Okay.', 'Will do.', 'Sure thing.', 'You got it.', 'Alright.', 'Sounds good.',
+    'No problem.', 'Coming right up.', 'Let me do that.', 'Okay, one sec.', 'Right away.', 'Ooh, fun.', 'Love it.'];
+  const recentAcks = [];
+  function nextAck() {
+    const fresh = ACKS.filter((t) => !recentAcks.includes(t));
+    const t = fresh[Math.floor(Math.random() * fresh.length)];
+    recentAcks.push(t);
+    if (recentAcks.length > 5) recentAcks.shift();
+    return t;
+  }
+  async function acknowledge() {
+    if (settings.ack === 'off') return;
+    const synth = window.speechSynthesis;
+    if (settings.ack === 'chime' || !settings.lang.toLowerCase().startsWith('en') || !synth) return chime();
+    const voice = await pickVoice().catch(() => null);
+    if (!voice) return chime();
+    if (!state.busy || state.speaking || synth.speaking || synth.pending) return;
+    const text = nextAck();
+    state.ackText = text;
+    state.ackUntil = Date.now() + 3000;
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice; u.lang = voice.lang; u.rate = Math.max(1, settings.rate || 1);
+    faceSpeak(text, u.rate);
+    u.addEventListener('start', faceRestart);
+    u.onend = u.onerror = () => { state.ackUntil = Date.now() + 1200; if (!state.speaking && face.speech && face.speech.text === text) faceQuiet(); };
+    synth.speak(u);
+  }
+  let audioCtx = null;
+  function chime() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const t = audioCtx.currentTime;
+      for (const [freq, at] of [[660, 0], [880, 0.09]]) {
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = freq;
+        g.gain.setValueAtTime(0.0001, t + at);
+        g.gain.exponentialRampToValueAtTime(0.12, t + at + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + at + 0.16);
+        o.connect(g).connect(audioCtx.destination);
+        o.start(t + at);
+        o.stop(t + at + 0.18);
+      }
+    } catch { /* no audio */ }
+  }
+
+  /** "Stop", Esc or ■: stop talking and drop the request in progress. */
+  function interrupt(heard) {
+    const wasBusy = cancelRequest(true);
+    stopSpeech();
+    state.buffer = [];
+    clearTimeout(state.flushTimer);
+    if (heard) showHeard(`(stop) ${heard}`);
+    ui.reply.textContent = wasBusy ? 'Stopped. The page is as it was.' : 'Okay.';
+    idleStatus();
+  }
+
+  // ======================================================================
+  // Voice in (Web Speech API)
+  // ======================================================================
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const NAME = 'Nova';
+  const wakeRe = /^\s*(?:(?:hey|hi|ok|okay)\s+)?nova\b[,.!?\s]*/i;
+  const stopRe = /^\s*(?:(?:hey\s+)?nova[,.!\s]+)?(?:stop|wait|hold on|hang on|cancel|never ?mind|pause|be quiet|quiet|enough|shush)\b[\s\w,.!]{0,20}$/i;
+  const COMPLETE = new Set(['stop', 'wait', 'yes', 'no', 'yep', 'nope', 'ok', 'okay', 'sure', 'thanks', 'thank you', 'undo', 'redo',
+    'undo that', 'redo that', 'cancel', 'done', 'perfect', 'great', 'go', 'go ahead', 'continue', 'goodbye', 'bye', 'save', 'save it', 'start over']);
+  const DANGLING = new Set(['and', 'or', 'but', 'so', 'then', 'the', 'a', 'an', 'to', 'of', 'with', 'for', 'in', 'on', 'at', 'from',
+    'uh', 'um', 'er', 'like', 'because', 'if', 'that', 'which', 'also', 'make', 'add', 'set', 'change', 'put', 'is', 'are', 'my', 'your', 'its']);
+  const FILLER_START = new Set(['so', 'and', 'but', 'then', 'um', 'uh', 'er', 'ah', 'well', 'like', 'okay', 'ok', 'yeah', 'hmm']);
+
+  const shouldListen = () => SR && state.started && !state.muted && !document.hidden;
+
+  function startRec() {
+    if (state.rec || !shouldListen()) return;
+    const rec = new SR();
+    rec.lang = settings.lang;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.onstart = () => { if (!state.speaking && !state.busy) idleStatus(); };
+    rec.onresult = onResult;
+    rec.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        state.muted = true;
+        renderButtons();
+        setStatus('error', 'Microphone blocked: allow it in the address bar, or type below');
+      } else if (e.error === 'network') setStatus('error', 'Speech service unreachable: type below instead');
+    };
+    rec.onend = () => {
+      if (state.rec === rec) state.rec = null;
+      if (state.buffer.length) flush();
+      if (shouldListen()) setTimeout(startRec, 250);
+    };
+    try { rec.start(); state.rec = rec; } catch { setTimeout(startRec, 500); }
+  }
+  function stopRec() {
+    clearTimeout(state.flushTimer);
+    state.buffer = [];
+    if (state.rec) { const r = state.rec; state.rec = null; try { r.abort(); } catch { /* already stopped */ } }
+  }
+  function toggleMute() {
+    if (!SR) return toast('Voice input needs Edge or Chrome. You can type instead.');
+    state.muted = !state.muted;
+    renderButtons();
+    if (state.muted) { stopRec(); idleStatus(); } else startRec();
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopRec(); else startRec(); });
+
+  function isEcho(t, spoken = state.speechText) {
+    const said = words(spoken);
+    if (!said.length) return false;
+    const heard = words(t);
+    if (!heard.length) return true;
+    const set = new Set(said);
+    return heard.filter((w) => set.has(w)).length / heard.length >= 0.6;
+  }
+
+  function onResult(e) {
+    let finalText = '';
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) {
+        finalText += ' ' + r[0].transcript;
+        const c = r[0].confidence;
+        if (typeof c === 'number' && c > 0) state.bufferConf = Math.min(state.bufferConf ?? 1, c);
+      } else interim += r[0].transcript;
+    }
+    finalText = finalText.trim();
+    const heardNow = (finalText + ' ' + interim).trim();
+    if (heardNow) face.hearingAt = performance.now();
+
+    // While Nova talks the mic stays on, but only "stop"-type commands count (the rest is Nova's own voice).
+    if (state.speaking) {
+      if (stopRe.test(heardNow) && !isEcho(heardNow)) interrupt(heardNow);
+      return;
+    }
+    if (Date.now() - state.speechEndedAt < 1500 && heardNow && isEcho(heardNow)) return;
+    if (Date.now() < state.ackUntil && heardNow && isEcho(heardNow, state.ackText)) return;
+    if (state.busy && finalText && stopRe.test(finalText) && words(finalText).length <= 5) return interrupt(finalText);
+
+    if (finalText) state.buffer.push(finalText);
+    showHeard(state.buffer.join(' '), interim);
+    clearTimeout(state.flushTimer);
+    if (!interim && state.buffer.length) state.flushTimer = setTimeout(flush, pauseFor(state.buffer.join(' ')));
+  }
+  function pauseFor(text) {
+    const t = text.trim();
+    const w = words(t);
+    const last = w[w.length - 1] || '';
+    const unfinished = /[,\-–—]$/.test(t) || DANGLING.has(last) || (w.length <= 2 && !COMPLETE.has(w.join(' ')));
+    return unfinished ? settings.silenceMs + 1600 : settings.silenceMs;
+  }
+  function flush() {
+    clearTimeout(state.flushTimer);
+    let text = state.buffer.join(' ').replace(/\s+/g, ' ').trim();
+    state.buffer = [];
+    state.bufferConf = null;
+    if (!text) return;
+    const w = words(text);
+    if (w.length && w.length <= 2 && FILLER_START.has(w[0]) && !COMPLETE.has(w.join(' '))) return showHeard('', `(ignored) ${text}`);
+    if (settings.wake) {
+      if (!wakeRe.test(text)) return showHeard('', `(say “${NAME}” first) ${text}`);
+      text = text.replace(wakeRe, '').trim();
+      if (!text) return showHeard('', `Say “${NAME}” and your request together.`);
+    }
+    if (state.busy && words(text).length <= 2 && !COMPLETE.has(text.toLowerCase().replace(/[.!?]+$/, ''))) return; // stray words while working
+    deliver(text, 'voice');
+  }
+
+  // ======================================================================
+  // Animated face (ported from Nova's overlay, without the brand logo)
+  // ======================================================================
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  function sv(tag, attrs = {}, ...kids) {
+    const el = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    for (const kid of kids) if (kid) el.append(kid);
+    return el;
+  }
+  const face = {
+    el: {}, raf: 0, last: 0, mood: 'idle', speech: null, hearingAt: 0, pointer: null, react: null, reactNod: 0, hearingNow: false,
+    blinkAt: 0, blinkStart: -1, blinkTwice: false, lookAt: 0, look: { x: 0, y: 0 },
+    cur: { open: 0, wide: 0, round: 0, smile: 0.35, brow: 0, furrow: 0, gx: 0, gy: 0, tilt: 0, lid: 1 },
+    tgt: { open: 0, wide: 0, round: 0, smile: 0.35, brow: 0, furrow: 0, gx: 0, gy: 0, tilt: 0, lid: 1 },
+  };
+  const EYES = [{ x: 101, y: 119 }, { x: 139, y: 119 }];
+  const MOUTH = { x: 120, y: 157 };
+
+  function buildFace() {
+    const E = face.el;
+    const defs = sv('defs', {},
+      sv('radialGradient', { id: 'nv-skin', cx: '45%', cy: '38%', r: '70%' },
+        sv('stop', { offset: '0', 'stop-color': '#f7d7c3' }), sv('stop', { offset: '.65', 'stop-color': '#eab89b' }), sv('stop', { offset: '1', 'stop-color': '#cf9474' })),
+      sv('linearGradient', { id: 'nv-hair', x1: '0', y1: '0', x2: '0', y2: '1' },
+        sv('stop', { offset: '0', 'stop-color': '#4a3128' }), sv('stop', { offset: '1', 'stop-color': '#24161a' })),
+      sv('radialGradient', { id: 'nv-iris', cx: '50%', cy: '50%', r: '50%' },
+        sv('stop', { offset: '0', 'stop-color': '#7cc0e8' }), sv('stop', { offset: '.6', 'stop-color': '#3a77a8' }), sv('stop', { offset: '1', 'stop-color': '#1c3c5e' })),
+      sv('linearGradient', { id: 'nv-top', x1: '0', y1: '0', x2: '0', y2: '1' },
+        sv('stop', { offset: '0', 'stop-color': '#7a5af5' }), sv('stop', { offset: '1', 'stop-color': '#3d2c8f' })),
+      sv('linearGradient', { id: 'nv-lip', x1: '0', y1: '0', x2: '0', y2: '1' },
+        sv('stop', { offset: '0', 'stop-color': '#c8646c' }), sv('stop', { offset: '1', 'stop-color': '#a9474f' })));
+    E.mouthClipPath = sv('path');
+    defs.append(sv('clipPath', { id: 'nv-mouth' }, E.mouthClipPath));
+    E.eyes = EYES.map((p, i) => {
+      defs.append(sv('clipPath', { id: `nv-eye${i}` }, sv('ellipse', { cx: p.x, cy: p.y, rx: 10.5, ry: 7 })));
+      const iris = sv('g', {},
+        sv('circle', { cx: p.x, cy: p.y, r: 6, fill: 'url(#nv-iris)' }),
+        sv('circle', { cx: p.x, cy: p.y, r: 2.7, fill: '#0d0d12' }),
+        sv('circle', { cx: p.x + 2, cy: p.y - 2.2, r: 1.5, fill: '#fff', opacity: '.9' }),
+        sv('circle', { cx: p.x - 1.8, cy: p.y + 1.8, r: 0.7, fill: '#fff', opacity: '.6' }));
+      const lid = sv('rect', { x: p.x - 13, width: 26, fill: '#e6b193' });
+      const lash = sv('path', { fill: 'none', stroke: '#2b1b1c', 'stroke-width': '1.8', 'stroke-linecap': 'round' });
+      const g = sv('g', {},
+        sv('g', { 'clip-path': `url(#nv-eye${i})` }, sv('ellipse', { cx: p.x, cy: p.y, rx: 10.5, ry: 7, fill: '#fbfaf8' }), iris, lid),
+        lash,
+        sv('path', { d: `M${p.x - 8} ${p.y + 9} Q${p.x} ${p.y + 11} ${p.x + 8} ${p.y + 9}`, fill: 'none', stroke: '#c98d70', 'stroke-width': '1', opacity: '.6' }));
+      return { g, iris, lid, lash, p };
+    });
+    E.brows = [0, 1].map(() => sv('path', { fill: 'none', stroke: '#3a2522', 'stroke-width': '3.4', 'stroke-linecap': 'round' }));
+    E.inner = sv('path', { fill: '#5b1d26' });
+    E.teeth = sv('rect', { x: MOUTH.x - 16, width: 32, height: 5, rx: 2, fill: '#f6f3ee', 'clip-path': 'url(#nv-mouth)' });
+    E.tongue = sv('ellipse', { cx: MOUTH.x, rx: 9, ry: 4, fill: '#c7545e', 'clip-path': 'url(#nv-mouth)' });
+    E.upper = sv('path', { fill: 'url(#nv-lip)' });
+    E.lower = sv('path', { fill: 'url(#nv-lip)' });
+    E.lowerShine = sv('path', { fill: '#fff', opacity: '.14' });
+    E.head = sv('g', {},
+      sv('ellipse', { cx: 77, cy: 126, rx: 6, ry: 11, fill: '#e2ab8c' }),
+      sv('ellipse', { cx: 163, cy: 126, rx: 6, ry: 11, fill: '#e2ab8c' }),
+      sv('path', { d: 'M120 58 C151 58 165 84 165 116 C165 148 147 175 120 181 C93 175 75 148 75 116 C75 84 89 58 120 58 Z', fill: 'url(#nv-skin)' }),
+      sv('ellipse', { cx: 92, cy: 143, rx: 10, ry: 6, fill: '#e57f84', opacity: '.22' }),
+      sv('ellipse', { cx: 148, cy: 143, rx: 10, ry: 6, fill: '#e57f84', opacity: '.22' }),
+      ...E.eyes.map((e) => e.g),
+      ...E.brows,
+      sv('path', { d: 'M123 117 Q125.5 129 126 136', fill: 'none', stroke: '#c58a6c', 'stroke-width': '1.4', 'stroke-linecap': 'round', opacity: '.45' }),
+      sv('path', { d: 'M114 139 Q116 142.5 120 142.5 Q124 142.5 126 139', fill: 'none', stroke: '#b97e61', 'stroke-width': '1.5', 'stroke-linecap': 'round' }),
+      E.inner, E.tongue, E.teeth, E.upper, E.lower, E.lowerShine,
+      sv('path', { d: 'M75 112 C70 72 96 50 124 52 C152 54 170 74 166 106 C160 90 146 79 126 78 C110 79 96 86 88 96 C84 101 80 106 75 112 Z', fill: 'url(#nv-hair)' }));
+    E.body = sv('g', {},
+      sv('path', { d: 'M64 112 C56 60 92 36 120 36 C152 36 186 58 177 116 C174 150 184 178 172 200 L68 200 C56 178 66 150 64 112 Z', fill: 'url(#nv-hair)' }),
+      sv('path', { d: 'M107 166 L107 194 Q120 202 133 194 L133 166 Z', fill: '#d79e80' }),
+      sv('path', { d: 'M50 240 C54 206 84 194 108 190 Q120 199 132 190 C156 194 186 206 190 240 Z', fill: 'url(#nv-top)' }),
+      sv('path', { d: 'M145 214 l2.2 5.2 5.6 .5 -4.3 3.7 1.3 5.5 -4.8 -2.9 -4.8 2.9 1.3 -5.5 -4.3 -3.7 5.6 -.5z', fill: '#ffd76a' }),
+      E.head);
+    E.svg = sv('svg', { viewBox: '20 30 200 210', class: 'face', 'aria-hidden': 'true' }, defs, E.body);
+    return h('div', { class: 'stage' }, h('div', { class: 'halo' }), E.svg, h('div', { class: 'thinkdots' }, h('i'), h('i'), h('i')));
+  }
+
+  function viseme(ch) {
+    if (!ch) return [0, 0, 0];
+    ch = ch.toLowerCase();
+    if (ch === 'a') return [1, 0.35, 0];
+    if (ch === 'e') return [0.65, 0.65, 0];
+    if (ch === 'i' || ch === 'y') return [0.42, 0.75, 0];
+    if (ch === 'o') return [0.85, 0, 0.85];
+    if (ch === 'u' || ch === 'w' || ch === 'q') return [0.32, 0, 1];
+    if ('mbp'.includes(ch)) return [0, 0.1, 0];
+    if (ch === 'f' || ch === 'v') return [0.12, 0.25, 0];
+    if ('lnrdt'.includes(ch)) return [0.38, 0.35, 0];
+    if (/\p{L}/u.test(ch)) return [0.34, 0.25, 0.1];
+    if (/[.,!?;:]/.test(ch)) return [0, 0, 0];
+    return [0.06, 0, 0];
+  }
+  const CPS = 14.5; // characters a second at speed 1, for the natural voices
+  function faceSpeak(text, rate = 1) { face.speech = { text: String(text || ''), t0: performance.now() + 150, cps: CPS * (rate || 1), lastB: null }; }
+  function faceBoundary(charIndex) {
+    const sp = face.speech;
+    if (!sp || typeof charIndex !== 'number') return;
+    const now = performance.now();
+    if (sp.lastB && charIndex > sp.lastB.ci) {
+      const measured = (charIndex - sp.lastB.ci) / ((now - sp.lastB.at) / 1000);
+      if (measured > 6 && measured < 30) sp.cps = sp.cps * 0.6 + measured * 0.4;
+    }
+    sp.lastB = { ci: charIndex, at: now };
+    sp.t0 = now - (charIndex / sp.cps) * 1000;
+  }
+  function faceRestart() { if (face.speech) face.speech.t0 = performance.now(); }
+  function faceQuiet() { face.speech = null; }
+  const reducedMotion = () => window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function faceFrame(now) {
+    face.raf = requestAnimationFrame(faceFrame);
+    const dt = Math.min(0.1, (now - face.last) / 1000);
+    face.last = now;
+    if (ui.panel.classList.contains('min') || document.hidden) return;
+    const t = now / 1000;
+    const T = face.tgt;
+    const C = face.cur;
+    const mood = face.mood;
+    const talking = !!face.speech;
+    const hearing = !talking && now - face.hearingAt < 1500;
+    const calm = reducedMotion() ? 0.3 : 1;
+
+    if (talking) {
+      const sp = face.speech;
+      const idx = ((now - sp.t0) / 1000) * sp.cps;
+      if (idx >= sp.text.length + 2) { T.open = 0; T.wide = 0; T.round = 0; } else {
+        const a = viseme(sp.text[Math.floor(idx)]);
+        const b = viseme(sp.text[Math.floor(idx) + 1]);
+        const f = idx % 1;
+        const jitter = 0.9 + 0.2 * Math.sin(t * 23);
+        T.open = (a[0] * (1 - f) + b[0] * f) * jitter;
+        T.wide = a[1] * (1 - f) + b[1] * f;
+        T.round = a[2] * (1 - f) + b[2] * f;
+      }
+    } else { T.open = 0; T.wide = 0; T.round = 0; }
+
+    const MOODS = {
+      listening: { smile: 0.45, brow: hearing ? 0.55 : 0.15, furrow: 0, lid: 1 },
+      working: { smile: 0.12, brow: 0.25, furrow: 0.55, lid: 0.92 },
+      speaking: { smile: 0.32, brow: 0.15 + C.open * 0.45, furrow: 0, lid: 1 },
+      error: { smile: -0.35, brow: 0.3, furrow: -0.6, lid: 0.95 },
+      idle: { smile: 0.25, brow: 0, furrow: 0, lid: 0.78 },
+    };
+    const m = MOODS[talking ? 'speaking' : mood] || MOODS.idle;
+    T.smile = m.smile; T.brow = m.brow; T.furrow = m.furrow;
+    let reactLid = 1;
+    let reactTilt = 0;
+    face.reactNod = 0;
+    const rx = face.react;
+    if (rx) {
+      const p = (now - rx.start) / rx.dur;
+      if (p >= 1) face.react = null;
+      else {
+        const env = p < 0.15 ? p / 0.15 : p > 0.75 ? (1 - p) / 0.25 : 1;
+        const mix = (a, b) => a + (b - a) * env;
+        if (rx.kind === 'wince') { T.smile = mix(T.smile, -0.6); T.furrow = mix(T.furrow, 0.95); T.brow = mix(T.brow, -0.2); reactLid = mix(1, 0.55); reactTilt = -3 * env; }
+        if (rx.kind === 'nod') face.reactNod = Math.sin(p * Math.PI * 4) * 2.6 * env;
+      }
+    }
+    face.hearingNow = hearing;
+
+    if (now > face.lookAt) {
+      face.look = { x: (Math.random() - 0.5) * 1.1, y: (Math.random() - 0.5) * 0.7 };
+      face.lookAt = now + 900 + Math.random() * 2600;
+    }
+    let gx = face.look.x;
+    let gy = face.look.y;
+    if (mood === 'working' && !talking) { gx = 0.6 + Math.sin(t * 0.7) * 0.15; gy = -0.75; }
+    else if (talking || hearing) { gx = face.look.x * 0.25; gy = face.look.y * 0.25; }
+    if (face.pointer && now - face.pointer.at < 1500 && !(mood === 'working' && !talking)) {
+      const r = face.el.svg.getBoundingClientRect();
+      gx = Math.max(-1, Math.min(1, (face.pointer.x - (r.left + r.width / 2)) / 320));
+      gy = Math.max(-1, Math.min(1, (face.pointer.y - (r.top + r.height * 0.45)) / 260));
+    }
+    T.gx = gx; T.gy = gy;
+    T.tilt = ((mood === 'working' && !talking ? 4 : hearing ? -3 : Math.sin(t * 0.35) * 1.5) + reactTilt) * calm;
+
+    let lid = m.lid * reactLid;
+    if (face.blinkStart < 0 && now > face.blinkAt) { face.blinkStart = now; face.blinkTwice = Math.random() < 0.18; }
+    if (face.blinkStart >= 0) {
+      const len = face.blinkTwice ? 360 : 150;
+      const p = (now - face.blinkStart) / len;
+      if (p >= 1) { face.blinkStart = -1; face.blinkAt = now + 1800 + Math.random() * 4200; }
+      else lid = Math.min(lid, Math.abs(Math.cos(Math.PI * p * (face.blinkTwice ? 2 : 1))) * m.lid);
+    }
+    const ease = (k) => 1 - Math.exp(-dt * k);
+    for (const k of ['open', 'wide', 'round']) C[k] += (T[k] - C[k]) * ease(24);
+    for (const k of ['smile', 'brow', 'furrow', 'tilt']) C[k] += (T[k] - C[k]) * ease(5);
+    for (const k of ['gx', 'gy']) C[k] += (T[k] - C[k]) * ease(face.blinkStart >= 0 ? 30 : 14);
+    C.lid = face.blinkStart >= 0 ? lid : C.lid + (lid - C.lid) * ease(10);
+    drawFace(t, calm);
+  }
+
+  function drawFace(t, calm) {
+    const C = face.cur;
+    const E = face.el;
+    const f = (n) => n.toFixed(2);
+    const breathe = Math.sin(t * 1.7) * 0.9 * calm;
+    const listeningNod = face.hearingNow ? Math.max(0, Math.sin(t * 2.2)) ** 3 * 1.6 : 0;
+    const nod = (C.open * 1.6 + (face.speech ? Math.sin(t * 3.1) * 0.6 : 0) + listeningNod + (face.reactNod || 0)) * calm;
+    E.body.setAttribute('transform', `translate(0 ${f(breathe * 0.5)})`);
+    E.head.setAttribute('transform', `translate(${f(C.gx * 1.2)} ${f(breathe * 0.4 + nod)}) rotate(${f(C.tilt + C.gx * 1.5)} 120 175)`);
+    for (const e of E.eyes) {
+      const { x, y } = e.p;
+      e.iris.setAttribute('transform', `translate(${f(C.gx * 3.6)} ${f(C.gy * 2.4)})`);
+      const top = y - 7 - 0.6 * C.brow;
+      const lidY = top + (1 - Math.max(0, Math.min(1, C.lid))) * 14.5;
+      e.lid.setAttribute('y', f(y - 14));
+      e.lid.setAttribute('height', f(Math.max(0, lidY - (y - 14))));
+      e.lash.setAttribute('d', `M${f(x - 11.5)} ${f(lidY + 1.6)} Q${f(x)} ${f(lidY - 3.2 * Math.max(0.2, C.lid))} ${f(x + 11.5)} ${f(lidY + 1.6)}`);
+    }
+    E.brows.forEach((b, i) => {
+      const dir = i === 0 ? 1 : -1;
+      const { x, y } = EYES[i];
+      const base = y - 15 - C.brow * 4;
+      const outerX = x - 12 * dir;
+      const innerX = x + 10 * dir;
+      const innerY = base + 2 + C.furrow * 3;
+      b.setAttribute('d', `M${f(outerX)} ${f(base + 3)} Q${f(x - 1 * dir)} ${f(base - 3 - C.brow * 1.5)} ${f(innerX)} ${f(innerY)}`);
+    });
+    const w = 15 * (1 + 0.22 * C.wide - 0.38 * C.round);
+    const gap = C.open * 17;
+    const cx = MOUTH.x;
+    const y0 = MOUTH.y;
+    const cy = y0 - 1 - C.smile * 4.5;
+    const L = `${f(cx - w)} ${f(cy)}`;
+    const R = `${f(cx + w)} ${f(cy)}`;
+    const topIn = y0 - gap * 0.18;
+    const botIn = y0 + gap + C.smile * 1.2;
+    const inner = `M${L} Q${f(cx)} ${f(topIn)} ${R} Q${f(cx)} ${f(botIn)} ${L} Z`;
+    E.inner.setAttribute('d', inner);
+    E.mouthClipPath.setAttribute('d', inner);
+    E.teeth.setAttribute('y', f(topIn - 1.5));
+    E.teeth.setAttribute('opacity', gap > 2.5 ? '1' : '0');
+    E.tongue.setAttribute('cy', f(botIn - 1));
+    E.tongue.setAttribute('opacity', gap > 5 ? '1' : '0');
+    E.upper.setAttribute('d',
+      `M${L} C${f(cx - w * 0.55)} ${f(y0 - 5.5 - gap * 0.1)} ${f(cx - w * 0.2)} ${f(y0 - 6.5 - gap * 0.1)} ${f(cx)} ${f(y0 - 4.6 - gap * 0.1)} ` +
+      `C${f(cx + w * 0.2)} ${f(y0 - 6.5 - gap * 0.1)} ${f(cx + w * 0.55)} ${f(y0 - 5.5 - gap * 0.1)} ${R} Q${f(cx)} ${f(topIn + 0.8)} ${L} Z`);
+    const lowOut = botIn + 5.5;
+    E.lower.setAttribute('d', `M${L} Q${f(cx)} ${f(botIn - 0.8)} ${R} C${f(cx + w * 0.6)} ${f(lowOut + 1.5)} ${f(cx - w * 0.6)} ${f(lowOut + 1.5)} ${L} Z`);
+    E.lowerShine.setAttribute('d', `M${f(cx - w * 0.35)} ${f(botIn + 2)} Q${f(cx)} ${f(botIn + 4)} ${f(cx + w * 0.35)} ${f(botIn + 2)} Q${f(cx)} ${f(botIn + 3)} ${f(cx - w * 0.35)} ${f(botIn + 2)} Z`);
+  }
+  window.addEventListener('pointermove', (e) => { face.pointer = { x: e.clientX, y: e.clientY, at: performance.now() }; }, { passive: true, capture: true });
+
+  function setAvatar(on) {
+    settings.avatar = !!on;
+    saveSettings();
+    ui.panel.classList.toggle('avatar', settings.avatar);
+    if (settings.avatar && !face.raf) { face.last = performance.now(); face.raf = requestAnimationFrame(faceFrame); }
+    if (!settings.avatar && face.raf) { cancelAnimationFrame(face.raf); face.raf = 0; }
+    renderButtons();
+    keepPanelOnScreen();
+  }
+
+  // ======================================================================
+  // Sketch: draw what you want; Nova builds it
+  // ======================================================================
+  const SK = '#ff2d92';
+  const SK_TOOLS = { pen: '✎ Pen', box: '▭ Box', arrow: '➝ Arrow', text: 'T Text' };
+  const sk = { on: false, tool: 'pen', shapes: [], n: 0, drag: null, input: null };
+  const skSvg = $('#sketch');
+  const skG = $('#skg');
+  const svgEl = (tag, attrs = {}) => sv(tag, attrs);
+  const bboxOf = (pts) => {
+    let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+    for (const p of pts) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  };
+  function looksLikeBox(pts) {
+    const r = bboxOf(pts);
+    if (r.w < 30 || r.h < 20 || pts.length < 8) return false;
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    const m = Math.min(r.w, r.h);
+    if (Math.hypot(a.x - b.x, a.y - b.y) > 0.25 * Math.max(r.w, r.h)) return false;
+    let off = 0;
+    for (const p of pts) off += Math.min(p.x - r.x, r.x + r.w - p.x, p.y - r.y, r.y + r.h - p.y);
+    if (off / pts.length > 0.08 * m + 3) return false;
+    const corners = [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
+    return corners.every(([cx, cy]) => pts.some((p) => Math.hypot(p.x - cx, p.y - cy) < 0.15 * m + 4));
+  }
+  function shapeRect(s) {
+    let r;
+    if (s.type === 'pen') r = bboxOf(s.pts);
+    else if (s.type === 'text') {
+      try { const b = s.node.getBBox(); r = { x: b.x, y: b.y, w: b.width, h: b.height }; } catch { r = { x: s.from.x, y: s.from.y, w: 0, h: 0 }; }
+    } else r = bboxOf([s.from, s.to]);
+    return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) };
+  }
+  function drawShape(s) {
+    const st = { stroke: SK, 'stroke-width': 3, fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+    const kids = [];
+    if (s.type === 'pen') kids.push(svgEl('path', { ...st, d: 'M' + s.pts.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' L') }));
+    else if (s.type === 'box') {
+      const r = bboxOf([s.from, s.to]);
+      kids.push(svgEl('rect', { ...st, x: r.x, y: r.y, width: r.w, height: r.h, rx: 6, fill: 'rgba(255,45,146,.07)' }));
+    } else if (s.type === 'arrow') {
+      const a = s.from;
+      const b = s.to;
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
+      const p1 = { x: b.x - 14 * Math.cos(ang - 0.45), y: b.y - 14 * Math.sin(ang - 0.45) };
+      const p2 = { x: b.x - 14 * Math.cos(ang + 0.45), y: b.y - 14 * Math.sin(ang + 0.45) };
+      kids.push(svgEl('path', { ...st, d: `M${a.x} ${a.y} L${b.x} ${b.y} M${p1.x} ${p1.y} L${b.x} ${b.y} L${p2.x} ${p2.y}` }));
+    } else if (s.type === 'text') {
+      const t = svgEl('text', { x: s.from.x + 7, y: s.from.y + 19, fill: SK, stroke: '#fff', 'stroke-width': 4, 'paint-order': 'stroke',
+        'font-family': 'system-ui, -apple-system, Segoe UI, sans-serif', 'font-size': 16, 'font-weight': 600 });
+      t.textContent = s.text;
+      kids.push(t);
+    }
+    if (s.n && s.type !== 'text') {
+      const r = s.type === 'pen' ? bboxOf(s.pts) : bboxOf([s.from, s.to]);
+      const bx = s.type === 'arrow' ? s.from.x - 8 : r.x;
+      const by = (s.type === 'arrow' ? s.from.y : r.y) - 21;
+      kids.push(svgEl('rect', { x: bx, y: by, width: 17, height: 17, rx: 8.5, fill: SK }));
+      const num = svgEl('text', { x: bx + 8.5, y: by + 12.5, fill: '#fff', 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'system-ui, sans-serif' });
+      num.textContent = String(s.n);
+      kids.push(num);
+    }
+    s.node.replaceChildren(...kids);
+  }
+  const pt = (e) => ({ x: e.clientX, y: e.clientY });
+  skSvg.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    if (sk.tool === 'text') { openSkText(e.clientX, e.clientY); return; }
+    finishSkText(true);
+    const p = pt(e);
+    const s = { type: sk.tool, pts: [p], from: p, to: p, node: svgEl('g') };
+    skG.append(s.node);
+    sk.drag = s;
+    skSvg.setPointerCapture(e.pointerId);
+    drawShape(s);
+  });
+  skSvg.addEventListener('pointermove', (e) => {
+    const s = sk.drag;
+    if (!s) return;
+    const p = pt(e);
+    if (s.type === 'pen') {
+      const l = s.pts[s.pts.length - 1];
+      if (Math.hypot(p.x - l.x, p.y - l.y) < 2) return;
+      s.pts.push(p);
+    }
+    s.to = p;
+    drawShape(s);
+  });
+  const endDrag = () => {
+    const s = sk.drag;
+    if (!s) return;
+    sk.drag = null;
+    const r = s.type === 'pen' ? bboxOf(s.pts) : bboxOf([s.from, s.to]);
+    const tiny = s.type === 'arrow' ? Math.hypot(s.to.x - s.from.x, s.to.y - s.from.y) < 14 : Math.max(r.w, r.h) < 8;
+    if (tiny) { s.node.remove(); return; }
+    if (s.type === 'pen' && looksLikeBox(s.pts)) { s.type = 'box'; s.from = { x: r.x, y: r.y }; s.to = { x: r.x + r.w, y: r.y + r.h }; s.tidied = true; }
+    s.n = ++sk.n;
+    sk.shapes.push(s);
+    drawShape(s);
+    renderSketchBar();
+  };
+  skSvg.addEventListener('pointerup', endDrag);
+  skSvg.addEventListener('pointercancel', endDrag);
+
+  function openSkText(x, y) {
+    finishSkText(true);
+    const inp = h('input', { class: 'sktext', placeholder: 'Label, then Enter', style: `left:${Math.round(x)}px;top:${Math.round(y) - 4}px` });
+    sk.input = { inp, at: { x, y: y - 4 } };
+    inp.addEventListener('blur', () => finishSkText(true));
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finishSkText(true); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finishSkText(false); }
+    });
+    document.body.append(inp);
+    inp.focus(); // at once, so the first letters typed aren't lost
+    requestAnimationFrame(() => { if (document.activeElement !== inp && inp.isConnected) inp.focus(); });
+  }
+  function finishSkText(keep) {
+    const st = sk.input;
+    if (!st) return;
+    sk.input = null;
+    const t = st.inp.value.trim();
+    st.inp.remove();
+    if (!keep || !t) return;
+    const s = { type: 'text', text: t.slice(0, 120), from: st.at, to: st.at, node: svgEl('g') };
+    skG.append(s.node);
+    s.n = ++sk.n;
+    sk.shapes.push(s);
+    drawShape(s);
+    renderSketchBar();
+  }
+  function undoShape() { const s = sk.shapes.pop(); if (s) s.node.remove(); renderSketchBar(); }
+  function clearSketch() { finishSkText(false); for (const s of sk.shapes) s.node.remove(); sk.shapes = []; sk.n = 0; renderSketchBar(); }
+  function setSkTool(t) { if (!SK_TOOLS[t]) return; finishSkText(true); sk.tool = t; renderSketchBar(); }
+  function toggleSketch(on = !sk.on) {
+    if (on && state.pointing) setPointing(false);
+    if (on && state.adjusting) toggleAdjust(false);
+    if (!on) finishSkText(true);
+    sk.on = on;
+    document.body.classList.toggle('sketching', on);
+    skSvg.setAttribute('viewBox', `0 0 ${innerWidth} ${innerHeight}`);
+    renderSketchBar();
+    renderButtons();
+  }
+  function renderSketchBar() {
+    const bar = $('#skbar');
+    bar.replaceChildren(
+      ...Object.entries(SK_TOOLS).map(([t, label]) => h('button', { class: t === sk.tool ? 'on' : '', title: `${label.slice(2)} (${t[0].toUpperCase()})`, onclick: () => setSkTool(t) }, label)),
+      h('span', { class: 'sep' }),
+      h('button', { title: 'Undo the last shape (Ctrl+Z)', onclick: undoShape, disabled: !sk.shapes.length }, '↶'),
+      h('button', { title: 'Clear the sketch', onclick: clearSketch, disabled: !sk.shapes.length }, 'Clear'),
+      h('span', { class: 'hint' }, sk.shapes.length ? `${sk.shapes.length} shape${sk.shapes.length > 1 ? 's' : ''}` : 'Draw a box where something goes, label it, point with arrows'),
+      h('button', { class: 'primary', style: 'padding:4px 12px', onclick: applySketch, disabled: !sk.shapes.length && !sk.input }, 'Apply'),
+      h('button', { title: 'Close (Esc)', onclick: () => { clearSketch(); toggleSketch(false); } }, '✕'),
+    );
+  }
+
+  /** The sketch as Nova reads it: each shape, where it is, and what on the canvas it sits over or points at. */
+  async function sketchReport(shapes) {
+    const rects = new Map(shapes.map((s) => [s, shapeRect(s)]));
+    const mid = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+    const within = (p, r) => p.x >= r.x - 4 && p.x <= r.x + r.w + 4 && p.y >= r.y - 4 && p.y <= r.y + r.h + 4;
+    const boxes = shapes.filter((s) => s.type === 'box' || s.type === 'pen');
+    // One round trip to the canvas for every point we want to know about.
+    const asks = [];
+    const ask = (p) => { asks.push({ x: Math.round(p.x), y: Math.round(p.y) }); return asks.length - 1; };
+    const plan = shapes.map((s) => {
+      const r = rects.get(s);
+      if (s.type === 'arrow') return { from: ask(s.from), to: ask(s.to) };
+      if (s.type === 'text') return { on: ask(mid(r)) };
+      const grid = [];
+      for (const fx of [0.2, 0.5, 0.8]) for (const fy of [0.2, 0.5, 0.8]) grid.push(ask({ x: r.x + r.w * fx, y: r.y + r.h * fy }));
+      return { grid };
+    });
+    const res = await askCanvas(asks);
+    const at = (i) => res[i] || null;
+    const shapesOut = shapes.map((s, k) => {
+      const r = rects.get(s);
+      const it = { n: s.n, type: s.type === 'pen' ? 'freehand' : s.type, rect: r, where: describeWhere(r) };
+      const pl = plan[k];
+      if (s.type === 'arrow') { it.fromPoint = { x: Math.round(s.from.x), y: Math.round(s.from.y) }; it.toPoint = { x: Math.round(s.to.x), y: Math.round(s.to.y) }; it.from = at(pl.from); it.to = at(pl.to); }
+      else if (s.type === 'text') {
+        it.text = s.text;
+        const box = boxes.find((b) => within(mid(r), rects.get(b)));
+        if (box) it.labels = box.n; else it.over = at(pl.on);
+      } else {
+        const seen = new Map();
+        for (const i of pl.grid) { const d = at(i); if (d && !seen.has(d.sel)) seen.set(d.sel, d); }
+        if (seen.size) it.over = [...seen.values()].slice(0, 5);
+        else it.over = 'empty space';
+        const labels = shapes.filter((t) => t.type === 'text' && within(mid(rects.get(t)), r)).map((t) => t.text);
+        if (labels.length) it.labels = labels;
+        if (s.tidied) it.note = 'drawn freehand, recognised as a box';
+      }
+      return it;
+    });
+    return { window: { w: innerWidth, h: innerHeight }, shapes: shapesOut };
+  }
+  function describeWhere(r) {
+    const cx = (r.x + r.w / 2) / innerWidth;
+    const cy = (r.y + r.h / 2) / innerHeight;
+    const v = cy < 0.33 ? 'top' : cy > 0.67 ? 'bottom' : 'middle';
+    const hz = cx < 0.33 ? 'left' : cx > 0.67 ? 'right' : 'centre';
+    return v === 'middle' && hz === 'centre' ? 'centre' : `${v} ${hz}`;
+  }
+  /** The drawing on its own, on white, as a PNG (at most 1280 wide). */
+  function sketchPng() {
+    return new Promise((resolve) => {
+      const W = innerWidth;
+      const H = innerHeight;
+      const s = Math.min(1, 1280 / W);
+      const markup = `<svg xmlns="${SVGNS}" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#fff"/>${skG.innerHTML}</svg>`;
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = Math.round(W * s);
+        c.height = Math.round(H * s);
+        const g = c.getContext('2d');
+        g.drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/png'));
+      };
+      img.onerror = () => resolve(null);
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+    });
+  }
+  async function applySketch() {
+    finishSkText(true);
+    if (!sk.shapes.length) return toggleSketch(false);
+    const report = await sketchReport(sk.shapes);
+    const png = await sketchPng();
+    att.sketch = { report, count: sk.shapes.length, image: png ? { mime: 'image/png', data: png.split(',')[1] } : null, url: png };
+    if (!att.sketch.image) delete att.sketch.image;
+    clearSketch();
+    toggleSketch(false);
+    renderChips();
+    ui.input.placeholder = 'What should it be? (Enter builds the sketch)';
+    ui.input.focus();
+    say('Got your sketch. Tell me what it is, or press Enter and I will build it.');
+  }
+
+  // ======================================================================
+  // Pointing (🎯 or Alt+click on the canvas)
+  // ======================================================================
+  function setPointing(on) {
+    if (on && sk.on) toggleSketch(false);
+    if (on && state.adjusting) toggleAdjust(false);
+    state.pointing = on;
+    toCanvas({ type: 'pointMode', on });
+    renderButtons();
+    if (on) setStatus(state.muted ? 'idle' : 'listening', 'Click something on the canvas (Esc cancels)');
+    else idleStatus();
+  }
+
+  // ======================================================================
+  // ✥ Move and resize by hand. The canvas previews it; Nova writes it into the page's code.
+  // ======================================================================
+  function toggleAdjust(on = !state.adjusting) {
+    if (on && current() == null) { toast('Make something first, then move it around'); return; }
+    if (on && sk.on) toggleSketch(false);
+    if (on && state.pointing) setPointing(false);
+    state.adjusting = on;
+    document.body.classList.toggle('adjusting', on);
+    toCanvas({ type: 'adjustMode', on, snap: settings.snap !== false });
+    if (on) frame.focus(); // so arrow keys and Esc reach the canvas
+    renderAdjustBar();
+    renderButtons();
+  }
+  function renderAdjustBar() {
+    const bar = $('#adjbar');
+    if (!bar) return;
+    const n = att.adjust ? att.adjust.length : 0;
+    bar.replaceChildren(
+      h('span', { class: 'hint' }, (navigator.maxTouchPoints > 0 ? '✥ Drag to move (finger or mouse)' : '✥ Drag to move') + ' · pull the handles to resize · arrows nudge · Alt+↑ selects the container · hold Alt to skip snapping'),
+      h('span', { class: 'sep' }),
+      h('button', { class: settings.snap !== false ? 'on' : '', title: 'Snap into line with the window and nearby things', onclick: () => {
+        settings.snap = settings.snap === false;
+        saveSettings();
+        toCanvas({ type: 'adjustSnap', on: settings.snap });
+        renderAdjustBar();
+      } }, '⌗ Snap'),
+      h('button', { title: 'Undo the last hand change (Ctrl+Z)', disabled: !n, onclick: () => toCanvas({ type: 'adjustUndo' }) }, '↶'),
+      h('span', { class: 'hint' }, n ? `${n} thing${n > 1 ? 's' : ''} changed` : 'Nothing changed yet'),
+      h('button', { class: 'primary', style: 'padding:4px 12px', title: 'Have Nova make these changes real (or just say what you want, like “line these up”)', disabled: !n, onclick: applyAdjust }, 'Apply'),
+      h('button', { title: 'Put everything back', disabled: !n, onclick: discardAdjust }, 'Discard'),
+      h('button', { title: 'Close (Esc). Your changes stay until you apply or discard them.', onclick: () => toggleAdjust(false) }, '✕'),
+    );
+  }
+  function applyAdjust() {
+    if (!att.adjust) return;
+    const t = ui.input.value.trim();
+    ui.input.value = '';
+    toggleAdjust(false);
+    deliver(t || 'Make my hand changes permanent.', 'typed');
+  }
+  function discardAdjust() {
+    toCanvas({ type: 'adjustDiscard' });
+    att.adjust = null;
+    renderChips();
+    renderAdjustBar();
+  }
+
+  // ======================================================================
+  // Saving: download and the gallery (IndexedDB)
+  // ======================================================================
+  let dbp = null; // one database per person
+  function db() {
+    if (dbp) return dbp;
+    dbp = new Promise((resolve, reject) => {
+      const r = indexedDB.open(dbNameOf(people.current), 1);
+      r.onupgradeneeded = () => {
+        r.result.createObjectStore('creations', { keyPath: 'id' });
+        r.result.createObjectStore('state', { keyPath: 'k' });
+      };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    return dbp;
+  }
+  async function idb(storeName, mode, fn) {
+    const d = await db();
+    return new Promise((resolve, reject) => {
+      const tx = d.transaction(storeName, mode);
+      const req = fn(tx.objectStore(storeName));
+      tx.oncomplete = () => resolve(req && req.result);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  let autosaveTimer = 0;
+  function saveSessionNow() {
+    clearTimeout(autosaveTimer);
+    const from = Math.max(0, canvas.versions.length - 20); // keep the last 20 versions
+    return idb('state', 'readwrite', (s) => s.put({ k: 'session', versions: canvas.versions.slice(from), labels: canvas.labels.slice(from),
+      idx: Math.max(0, canvas.idx - from), name: canvas.name, history: history.slice(-HISTORY_TURNS) }))
+      .catch(() => {});
+  }
+  function autosave() {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(saveSessionNow, 400);
+  }
+
+  // ----- People -----
+  const EMOJI = ['🙂', '🦊', '🐼', '🦄', '🐸', '🐙', '🚀', '🌈', '🎨', '⭐', '🐱', '🐶', '🦖', '🌻'];
+  function addPerson(name, emoji, copyConnection) {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    people.list.push({ id, name, emoji });
+    savePeople();
+    if (copyConnection) {
+      // Same AI connection and voice as the current person, so they can start straight away.
+      const copy = Object.assign({}, settings, { panelPos: '', avatar: false });
+      try {
+        localStorage.setItem(prefixOf(id) + 'settings', JSON.stringify(copy));
+        (settings.rememberKeys ? localStorage : sessionStorage).setItem(prefixOf(id) + 'keys', JSON.stringify(keys));
+      } catch { /* blocked */ }
+    }
+    return id;
+  }
+  function removePerson(id) {
+    if (id === people.current) return;
+    for (const st of [localStorage, sessionStorage]) for (const k of ['settings', 'keys']) { try { st.removeItem(prefixOf(id) + k); } catch { /* blocked */ } }
+    try { indexedDB.deleteDatabase(dbNameOf(id)); } catch { /* blocked */ }
+    people.list = people.list.filter((p) => p.id !== id);
+    savePeople();
+  }
+  /** Change who's creating: put this person's things away and bring the other person's out. */
+  async function switchPerson(id) {
+    const p = people.list.find((x) => x.id === id);
+    if (!p || id === people.current) return;
+    if (request) cancelRequest(true);
+    stopSpeech();
+    if (sk.on) { clearSketch(); toggleSketch(false); }
+    if (state.adjusting) toggleAdjust(false);
+    if (state.pointing) setPointing(false);
+    att.point = null; att.sketch = null; att.images = []; att.adjust = null;
+    await saveSessionNow();
+    const old = dbp;
+    dbp = null;
+    if (old) old.then((d) => d.close()).catch(() => {});
+    people.current = id;
+    savePeople();
+    for (const k of Object.keys(settings)) delete settings[k];
+    Object.assign(settings, SETTING_DEFAULTS, store.get('settings', {}));
+    keys = loadKeys();
+    canvas.versions = [null]; canvas.labels = ['Blank canvas']; canvas.idx = 0; canvas.name = ''; canvas.errors = [];
+    history.length = 0;
+    ui.panel.style.left = ui.panel.style.top = ui.panel.style.right = ui.panel.style.bottom = '';
+    setAvatar(settings.avatar);
+    await restore();
+    renderPerson();
+    renderChips();
+    renderAdjustBar();
+    renderButtons();
+    idleStatus();
+    if (state.rec && state.rec.lang !== settings.lang) { stopRec(); startRec(); }
+    const open = openModalEl();
+    if (open) closeModal(open);
+    if (!configured()) { openSettings(); return say(`Hi ${nameOf(p)}! First, connect me to an AI in settings.`); }
+    if (!state.started) return openWelcome();
+    say(current() == null ? `Hi ${nameOf(p)}! What shall we make?` : `Hi ${nameOf(p)}! Here's where you left off.`);
+  }
+  function renderPerson() {
+    if (!ui.person) return;
+    ui.person.textContent = me().emoji || '🙂';
+    ui.person.title = `Who's creating: ${nameOf(me())}. Click to switch, or to add someone.`;
+  }
+  function findPerson(name) {
+    const n = String(name || '').toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim();
+    return n ? people.list.find((p) => nameOf(p).toLowerCase() === n) : null;
+  }
+  function openPeople() {
+    const m = modal('people');
+    const nameIn = h('input', { placeholder: 'Their name', maxlength: '30', style: 'flex:1;min-width:0', 'aria-label': 'Name' });
+    const free = EMOJI.find((e) => !people.list.some((p) => p.emoji === e)) || EMOJI[0];
+    const emojiIn = h('select', { 'aria-label': 'Picture', style: 'font-size:18px' }, EMOJI.map((e) => h('option', { value: e, selected: e === free }, e)));
+    const copy = h('input', { type: 'checkbox', checked: true, id: 'pcopy' });
+    const msg = h('p', { class: 'small bad' });
+    const rows = people.list.map((p) => {
+      const cur = p.id === people.current;
+      return h('div', { class: 'person' + (cur ? ' cur' : '') },
+        h('span', { class: 'pe' }, p.emoji || '🙂'),
+        h('b', { style: 'flex:1' }, nameOf(p), cur ? h('span', { class: 'small' }, '  · creating now') : ''),
+        cur ? '' : h('button', { class: 'on', onclick: () => switchPerson(p.id) }, 'Switch'),
+        h('button', { title: 'Rename', onclick: () => {
+          const n = prompt('Name', p.name);
+          if (n == null || !n.trim()) return;
+          const other = findPerson(n);
+          if (other && other.id !== p.id) return alert(`There's already someone called ${n.trim()}.`);
+          p.name = n.trim().slice(0, 30); savePeople(); renderPerson(); openPeople();
+        } }, '✎'),
+        cur ? '' : h('button', { class: 'danger', title: 'Remove', onclick: () => {
+          if (!confirm(`Remove ${nameOf(p)}? Their canvas, gallery and settings in this browser are deleted too.`)) return;
+          removePerson(p.id); openPeople();
+        } }, '🗑'));
+    });
+    m.replaceChildren(h('div', { class: 'card' },
+      h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('h2', { style: 'flex:1' }, "Who's creating?"), h('button', { onclick: () => closeModal(m) }, '✕')),
+      h('p', { class: 'small' }, 'Everyone gets their own canvas, gallery, settings and AI key in this browser.'),
+      h('div', { class: 'people' }, rows),
+      h('h3', {}, 'Add someone'),
+      h('form', { style: 'display:flex;gap:8px', onsubmit: (e) => {
+        e.preventDefault();
+        const n = nameIn.value.trim().slice(0, 30);
+        if (!n) { msg.textContent = 'Type their name first.'; return nameIn.focus(); }
+        if (findPerson(n)) { msg.textContent = `There's already someone called ${n}.`; return nameIn.focus(); }
+        if (!me().name) { me().name = 'Me'; savePeople(); }
+        switchPerson(addPerson(n, emojiIn.value, copy.checked));
+      } }, emojiIn, nameIn, h('button', { class: 'primary', type: 'submit' }, 'Add')),
+      h('div', { class: 'inline', style: 'display:flex;gap:6px;align-items:center;margin-top:8px' }, copy,
+        h('label', { for: 'pcopy', class: 'small' }, `Use the same AI connection and key as ${nameOf(me())}`)),
+      msg,
+      h('p', { class: 'small', style: 'margin-top:14px' }, 'People are kept apart, but not locked: anyone using this browser can switch to anyone. ',
+        'Tip: bookmark this page with ', h('code', {}, '?person=Name'), ' at the end of the address to open straight to that person.')));
+    m.classList.add('open');
+    setTimeout(() => nameIn.focus(), 50);
+  }
+  async function restore() {
+    try {
+      const s = await idb('state', 'readonly', (st) => st.get('session'));
+      if (s && Array.isArray(s.versions) && s.versions.length) {
+        canvas.versions = s.versions;
+        canvas.labels = s.labels || s.versions.map(() => '');
+        canvas.idx = Math.max(0, Math.min(s.versions.length - 1, s.idx | 0));
+        canvas.name = s.name || '';
+        if (Array.isArray(s.history)) history.push(...s.history);
+      }
+    } catch { /* first run, or storage blocked */ }
+    render();
+  }
+
+  const titleOf = (html) => {
+    const m = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(html || '');
+    return m ? m[1].trim() : '';
+  };
+  const fileName = (s) => (s || 'my-creation').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 60) || 'my-creation';
+  function download(html = current(), name = canvas.name || titleOf(html)) {
+    if (html == null) return say('The canvas is empty, so there is nothing to download yet.');
+    const blob = new Blob([html], { type: 'text/html' });
+    const a = h('a', { href: URL.createObjectURL(blob), download: fileName(name) + '.html' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  async function saveToGallery(name) {
+    const html = current();
+    if (html == null) return say('The canvas is empty. Make something first, then save it.');
+    name = (name || canvas.name || titleOf(html) || `Creation ${new Date().toLocaleDateString()}`).trim().slice(0, 80);
+    const all = (await idb('creations', 'readonly', (s) => s.getAll()).catch(() => [])) || [];
+    const same = all.find((c) => c.name.toLowerCase() === name.toLowerCase());
+    const item = { id: same ? same.id : String(Date.now()), name, html, updated: Date.now() };
+    try {
+      await idb('creations', 'readwrite', (s) => s.put(item));
+      canvas.name = name;
+      autosave();
+      say(same ? `Updated ${name} in your gallery.` : `Saved as ${name}.`);
+    } catch {
+      sayError("I couldn't save to this browser's storage. Try Download instead.");
+    }
+  }
+
+  // ======================================================================
+  // UI: panel, chips, status, buttons
+  // ======================================================================
+  const ui = {};
+  function buildPanel() {
+    ui.dot = h('span', { class: 'dot' });
+    ui.mic = h('button', { title: 'Microphone on/off', onclick: toggleMute }, '🎤');
+    ui.stop = h('button', { class: 'danger', title: 'Stop talking / cancel (Esc)', onclick: () => interrupt(), style: 'display:none' }, '■');
+    ui.min = h('button', { title: 'Minimise', onclick: () => { ui.panel.classList.toggle('min'); ui.min.textContent = ui.panel.classList.contains('min') ? '▴' : '▾'; keepPanelOnScreen(); } }, '▾');
+    ui.headTitle = h('span', { class: 'title' }, 'Nova', h('small', {}, ''));
+    ui.look = h('button', { title: 'Show Nova as a face, or as text', onclick: () => setAvatar(!settings.avatar) }, '🙂');
+    ui.person = h('button', { onclick: () => openPeople() }, '🙂');
+    ui.head = h('div', { class: 'head', title: 'Drag to move. Double-click to put it back.' }, ui.dot, ui.headTitle, ui.stop, ui.mic, ui.look, ui.person,
+      h('button', { title: 'Settings', onclick: () => openSettings() }, '⚙'), ui.min);
+    ui.status = h('div', { class: 'status' });
+    ui.heard = h('div', { class: 'box' });
+    ui.reply = h('div', { class: 'box' }, 'Hi! Tell me what to make.');
+    ui.chips = h('div', { class: 'chips' });
+    ui.note = h('div', { class: 'note' });
+    ui.input = h('input', { placeholder: 'Type a request, or just talk…', 'aria-label': 'Request', autocomplete: 'off' });
+    ui.form = h('form', { class: 'ask', onsubmit: (e) => { e.preventDefault(); const t = ui.input.value; ui.input.value = ''; ui.input.placeholder = 'Type a request, or just talk…'; deliver(t, 'typed'); } },
+      ui.input, h('button', { class: 'on', type: 'submit', title: 'Send (Enter)' }, '➤'));
+    ui.undo = h('button', { title: 'Undo (Ctrl+Z)', onclick: undo }, '↶ Undo');
+    ui.redo = h('button', { title: 'Redo (Ctrl+Y)', onclick: redo }, '↷');
+    ui.point = h('button', { title: CROS ? 'Point at something: tap this, then click or tap it on the canvas, and say what to change' : 'Point at something on the canvas, then say what to change (or Alt+click it)', onclick: () => setPointing(!state.pointing) }, '🎯 Point');
+    ui.sketch = h('button', { title: `Sketch an idea (${SKETCH_KEY})`, onclick: () => toggleSketch() }, '✎ Sketch');
+    ui.adjust = h('button', { title: 'Move and resize things by hand (Alt+Shift+A)', onclick: () => toggleAdjust() }, '✥ Move');
+    ui.save = h('button', { title: 'Save to your gallery', onclick: () => saveToGallery() }, '💾');
+    ui.gallery = h('button', { title: 'Your gallery, and download', onclick: () => openGallery() }, '🖼');
+    ui.stage = buildFace();
+    ui.panel = h('div', { class: 'panel', role: 'region', 'aria-label': 'Nova' }, ui.head,
+      h('div', { class: 'body' },
+        ui.stage,
+        ui.status,
+        h('div', { class: 'you-wrap' }, h('div', { class: 'lbl' }, 'You'), ui.heard),
+        h('div', {}, h('div', { class: 'lbl' }, 'Nova'), ui.reply),
+        ui.chips, ui.note, ui.form,
+        h('div', { class: 'tools' }, ui.undo, ui.redo, ui.point, ui.adjust, ui.sketch, ui.save, ui.gallery)));
+    document.body.append(ui.panel);
+    if (!SR) ui.note.textContent = 'Voice input needs Microsoft Edge or Google Chrome. You can type instead.';
+    makeDraggable();
+  }
+
+  function makeDraggable() {
+    let drag = null;
+    ui.head.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      const r = ui.panel.getBoundingClientRect();
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      ui.head.classList.add('dragging');
+      ui.head.setPointerCapture(e.pointerId);
+    });
+    ui.head.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const r = ui.panel.getBoundingClientRect();
+      const x = Math.max(0, Math.min(innerWidth - r.width, e.clientX - drag.dx));
+      const y = Math.max(0, Math.min(innerHeight - 40, e.clientY - drag.dy));
+      Object.assign(ui.panel.style, { left: x + 'px', top: y + 'px', right: 'auto', bottom: 'auto' });
+    });
+    const end = () => {
+      if (!drag) return;
+      drag = null;
+      ui.head.classList.remove('dragging');
+      settings.panelPos = `${parseInt(ui.panel.style.left, 10)},${parseInt(ui.panel.style.top, 10)}`;
+      saveSettings();
+    };
+    ui.head.addEventListener('pointerup', end);
+    ui.head.addEventListener('pointercancel', end);
+    ui.head.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button')) return;
+      settings.panelPos = '';
+      saveSettings();
+      Object.assign(ui.panel.style, { left: '', top: '', right: '', bottom: '' });
+    });
+    window.addEventListener('resize', keepPanelOnScreen);
+    // Tablet mode: the on-screen keyboard covers the bottom of the window. Lift the panel above it.
+    if (window.visualViewport) {
+      const lift = () => {
+        const vv = window.visualViewport;
+        const covered = Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop));
+        ui.panel.style.transform = covered > 40 ? `translateY(-${covered}px)` : '';
+      };
+      visualViewport.addEventListener('resize', lift);
+      visualViewport.addEventListener('scroll', lift);
+    }
+  }
+  function keepPanelOnScreen() {
+    if (!settings.panelPos) return;
+    const [x, y] = settings.panelPos.split(',').map(Number);
+    const r = ui.panel.getBoundingClientRect();
+    Object.assign(ui.panel.style, {
+      left: Math.max(0, Math.min(innerWidth - r.width, x)) + 'px',
+      top: Math.max(0, Math.min(innerHeight - Math.min(r.height, 60), y)) + 'px', right: 'auto', bottom: 'auto',
+    });
+  }
+
+  function showHeard(text, interim = '') {
+    ui.heard.replaceChildren(text || '', interim ? h('span', { class: 'interim' }, (text ? ' ' : '') + interim) : '');
+  }
+  function setStatus(kind, text) {
+    ui.dot.className = 'dot ' + kind;
+    ui.status.textContent = text || '';
+    ui.status.classList.toggle('error', kind === 'error');
+    face.mood = kind;
+    ui.panel.classList.remove('mood-listening', 'mood-working', 'mood-speaking', 'mood-error', 'mood-idle');
+    ui.panel.classList.add('mood-' + kind);
+    ui.stop.style.display = kind === 'working' || kind === 'speaking' ? '' : 'none';
+  }
+  function idleStatus() {
+    if (state.busy) return setStatus('working', `Working with ${PROVIDERS[settings.provider].short}…`);
+    if (state.pointing) return setStatus(state.muted ? 'idle' : 'listening', 'Click something on the canvas (Esc cancels)');
+    if (!state.started) return setStatus('idle', 'Press Start to begin');
+    if (!SR) return setStatus('idle', 'Type a request below');
+    if (state.muted) return setStatus('idle', 'Mic off: click 🎤 or type');
+    setStatus('listening', settings.wake ? 'Listening for “Nova…”' : 'Listening… just talk');
+  }
+  function renderButtons() {
+    ui.mic.classList.toggle('on', !!SR && state.started && !state.muted);
+    ui.mic.textContent = state.muted || !SR ? '🔇' : '🎤';
+    ui.undo.disabled = canvas.idx <= 0;
+    ui.redo.disabled = canvas.idx >= canvas.versions.length - 1;
+    ui.point.classList.toggle('on', state.pointing);
+    ui.sketch.classList.toggle('on', sk.on);
+    ui.adjust.classList.toggle('on', state.adjusting);
+    ui.adjust.disabled = current() == null;
+    ui.save.disabled = current() == null;
+    ui.look.classList.toggle('on', !!settings.avatar);
+    ui.headTitle.lastChild.textContent = configured() ? `· ${PROVIDERS[settings.provider].short}` : '· not connected';
+  }
+  function renderChips() {
+    const kids = [];
+    if (att.point) kids.push(h('span', { class: 'chip', title: att.point.path || '' }, h('span', {}, `🎯 <${att.point.sel}>${att.point.text ? ` “${att.point.text}”` : ''}`),
+      h('button', { title: 'Remove', onclick: () => { att.point = null; toCanvas({ type: 'unmark' }); renderChips(); } }, '✕')));
+    if (att.adjust) kids.push(h('span', { class: 'chip' }, h('span', {}, `✥ ${att.adjust.length} hand change${att.adjust.length > 1 ? 's' : ''}: say what you want, or press Apply`),
+      h('button', { title: 'Discard', onclick: discardAdjust }, '✕')));
+    if (att.sketch) kids.push(h('span', { class: 'chip sk' }, att.sketch.url ? h('img', { src: att.sketch.url, alt: '' }) : null,
+      h('span', {}, `✎ Sketch, ${att.sketch.count} shape${att.sketch.count > 1 ? 's' : ''}`), h('button', { title: 'Remove', onclick: () => { att.sketch = null; renderChips(); } }, '✕')));
+    att.images.forEach((im, i) => kids.push(h('span', { class: 'chip' }, h('img', { src: im.url, alt: '' }), h('span', {}, 'Picture'),
+      h('button', { title: 'Remove', onclick: () => { att.images.splice(i, 1); renderChips(); } }, '✕'))));
+    if (canvas.errors.length) kids.push(h('span', { class: 'chip warn', title: canvas.errors.map((e) => e.message).join('\n') },
+      h('span', {}, `⚠ The page reported ${canvas.errors.length > 1 ? 'errors' : 'an error'}; Nova will see ${canvas.errors.length > 1 ? 'them' : 'it'} next time`)));
+    ui.chips.replaceChildren(...kids);
+  }
+
+  // ======================================================================
+  // Modals: welcome, settings, gallery
+  // ======================================================================
+  function modal(id) {
+    let m = document.getElementById(id);
+    if (!m) {
+      m = h('div', { class: 'modal', id, onclick: (e) => { if (e.target === m && id !== 'welcome') closeModal(m); } });
+      document.body.append(m);
+    }
+    return m;
+  }
+  const closeModal = (m) => m.classList.remove('open');
+  const openModalEl = () => document.querySelector('.modal.open');
+
+  function openWelcome() {
+    const m = modal('welcome');
+    const ready = configured();
+    m.replaceChildren(h('div', { class: 'card welcome' },
+      h('div', { style: 'font-size:42px' }, '✨'),
+      h('div', { class: 'big' }, people.list.length > 1 ? `Hi, ${nameOf(me())}!` : 'Nova Canvas'),
+      people.list.length > 1 ? h('div', { class: 'whois' }, people.list.map((p) => h('button', { class: p.id === people.current ? 'on' : '', onclick: () => switchPerson(p.id) }, `${p.emoji || '🙂'} ${nameOf(p)}`)),
+        h('button', { title: 'Add or remove people', onclick: () => openPeople() }, '＋')) : '',
+      h('p', {}, 'Say what you imagine and watch it appear. A blank page that turns into pictures, cards, games and little worlds.'),
+      h('ul', {},
+        h('li', {}, 'Talk, or type in the panel at the bottom right'),
+        h('li', {}, '🎯 Point at something and say “make this bigger”'),
+        h('li', {}, '✎ Sketch where things go, or paste a picture to copy its style'),
+        h('li', {}, '✥ Move things and resize them by hand, then press Apply'),
+        h('li', {}, 'Say “undo”, “start over”, or “save it as my space scene”')),
+      ready ? h('p', { class: 'small' }, `Connected to ${PROVIDERS[settings.provider].label} · ${modelFor()}`) : h('p', { class: 'small' }, 'First, connect an AI: Claude, ChatGPT, Gemini, or your own.'),
+      h('div', { class: 'actions', style: 'justify-content:center' },
+        h('button', { onclick: () => openSettings() }, ready ? '⚙ Settings' : '⚙ Connect an AI'),
+        h('button', { class: 'primary', onclick: start, disabled: !ready }, '▶ Start'))));
+    m.classList.add('open');
+  }
+
+  function start() {
+    closeModal(modal('welcome'));
+    state.started = true;
+    // Speaking needs a click first (browser autoplay rules): this click is it.
+    const greet = current() == null ? "Hi, I'm Nova. Tell me what to make, like a night sky full of stars, or a little game." : "Welcome back. Here's where we left off. What next?";
+    say(greet).then(() => startRec());
+    if (window.speechSynthesis) loadVoices();
+    startRec();
+    renderButtons();
+  }
+
+  function openSettings() {
+    const m = modal('settings');
+    let provider = settings.provider;
+    const keyDraft = Object.assign({}, keys);
+    const modelDraft = Object.assign({}, settings.models);
+    const list = h('datalist', { id: 'models' });
+    const result = h('span', { class: 'small' });
+    const keyInput = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false' });
+    const modelInput = h('input', { list: 'models', spellcheck: 'false' });
+    const baseInput = h('input', { value: settings.base, spellcheck: 'false' });
+    const baseRow = h('div', { class: 'row' }, h('label', {}, 'Server URL'), baseInput);
+    const keyLink = h('a', { target: '_blank', rel: 'noopener' }, 'Get a key');
+    const remember = h('input', { type: 'checkbox', checked: settings.rememberKeys });
+    const providerSel = h('select', {}, ...Object.entries(PROVIDERS).map(([k, p]) => h('option', { value: k, selected: k === provider }, p.label)));
+    const syncProvider = () => {
+      const p = PROVIDERS[provider];
+      keyInput.value = keyDraft[provider] || '';
+      keyInput.placeholder = p.keyHint;
+      modelInput.value = modelDraft[provider] || p.model;
+      baseRow.style.display = provider === 'compat' ? '' : 'none';
+      keyLink.style.display = p.keyUrl ? '' : 'none';
+      if (p.keyUrl) keyLink.href = p.keyUrl;
+      list.replaceChildren();
+      result.textContent = '';
+    };
+    providerSel.addEventListener('change', () => { keyDraft[provider] = keyInput.value.trim(); modelDraft[provider] = modelInput.value.trim(); provider = providerSel.value; syncProvider(); });
+    const check = h('button', { type: 'button', onclick: async () => {
+      result.className = 'small';
+      result.textContent = 'Checking…';
+      try {
+        const ids = await listModels(provider, keyInput.value.trim(), baseInput.value.trim() || PROVIDERS.compat.base);
+        list.replaceChildren(...ids.slice(0, 200).map((id) => h('option', { value: id })));
+        const want = modelInput.value.trim();
+        result.className = 'small ok';
+        result.textContent = ids.length
+          ? (ids.includes(want) ? `✓ Connected. “${want}” is available (${ids.length} models in the list).` : `✓ Connected, but “${want}” isn't in your list. Pick one from the model box.`)
+          : '✓ Connected.';
+        if (ids.length && !ids.includes(want)) result.className = 'small bad';
+      } catch (e) {
+        result.className = 'small bad';
+        result.textContent = '✕ ' + (e.message || String(e));
+      }
+    } }, 'Check & list models');
+    const show = h('button', { type: 'button', title: 'Show or hide the key', onclick: () => { keyInput.type = keyInput.type === 'password' ? 'text' : 'password'; } }, '👁');
+
+    // voice settings
+    const voiceSel = h('select', {}, h('option', { value: '' }, 'Automatic (best natural voice)'));
+    loadVoices().then((vs) => {
+      const lang2 = settings.lang.slice(0, 2).toLowerCase();
+      const pick = vs.filter((v) => v.lang.toLowerCase().startsWith(lang2));
+      for (const v of (pick.length ? pick : vs)) voiceSel.append(h('option', { value: v.name, selected: v.name === settings.voiceName }, `${v.name.replace(/^Microsoft /, '')} (${v.lang})`));
+    });
+    const rate = h('input', { type: 'range', min: '0.7', max: '1.5', step: '0.05', value: String(settings.rate) });
+    const langInput = h('input', { value: settings.lang, style: 'max-width:110px', title: 'Speech language, for example en-US, en-GB, es-ES, fr-FR' });
+    const pause = h('select', {}, ...[[900, 'Short'], [1200, 'Normal'], [1700, 'Long'], [2400, 'Very long']].map(([v, l]) => h('option', { value: String(v), selected: Number(settings.silenceMs) === v }, l)));
+    const ack = h('select', {}, ...[['voice', 'Say “Got it”'], ['chime', 'Chime'], ['off', 'Nothing']].map(([v, l]) => h('option', { value: v, selected: settings.ack === v }, l)));
+    const wake = h('input', { type: 'checkbox', checked: settings.wake });
+    const avatar = h('input', { type: 'checkbox', checked: settings.avatar });
+
+    const save = () => {
+      keyDraft[provider] = keyInput.value.trim();
+      modelDraft[provider] = modelInput.value.trim();
+      settings.provider = provider;
+      settings.models = modelDraft;
+      settings.base = baseInput.value.trim() || PROVIDERS.compat.base;
+      settings.rememberKeys = remember.checked;
+      settings.voiceName = voiceSel.value;
+      settings.rate = Number(rate.value) || 1;
+      settings.lang = langInput.value.trim() || 'en-US';
+      settings.silenceMs = Number(pause.value) || 1200;
+      settings.ack = ack.value;
+      settings.wake = wake.checked;
+      keys = keyDraft;
+      saveKeys();
+      saveSettings();
+      setAvatar(avatar.checked);
+      if (state.rec && state.rec.lang !== settings.lang) { stopRec(); startRec(); }
+      closeModal(m);
+      renderButtons();
+      idleStatus();
+      if (!state.started) openWelcome();
+    };
+
+    m.replaceChildren(h('form', { class: 'card', onsubmit: (e) => { e.preventDefault(); save(); } },
+      h('h2', {}, 'Settings'),
+      h('h3', {}, 'AI connection'),
+      h('div', { class: 'row' }, h('label', {}, 'Provider'), providerSel),
+      baseRow,
+      h('div', { class: 'row' }, h('label', {}, 'API key'), h('div', { class: 'inline' }, keyInput, show, keyLink)),
+      h('div', { class: 'row' }, h('label', {}, 'Model'), h('div', { class: 'inline' }, modelInput, list)),
+      h('div', { class: 'row' }, h('span'), h('div', { class: 'inline' }, check)),
+      h('div', { class: 'row' }, h('span'), result),
+      h('div', { class: 'row' }, h('label', {}, 'Remember key'), h('label', { class: 'small' }, remember, ' Keep it in this browser (otherwise only until this tab closes)')),
+      h('p', { class: 'small' }, 'Your key stays in this browser and is sent only to the provider you pick. The pages Nova makes run in a sandbox that cannot see it. Each request is billed to your account by that provider.'),
+      h('h3', {}, 'Voice'),
+      h('div', { class: 'row' }, h('label', {}, 'Nova’s voice'), h('div', { class: 'inline' }, voiceSel,
+        h('button', { type: 'button', onclick: () => { settings.voiceName = voiceSel.value; settings.rate = Number(rate.value) || 1; say("Hi! This is how I sound."); } }, 'Test'))),
+      h('div', { class: 'row' }, h('label', {}, 'Speed'), rate),
+      h('div', { class: 'row' }, h('label', {}, 'Language'), langInput),
+      h('div', { class: 'row' }, h('label', {}, 'Wait after I stop'), pause),
+      h('div', { class: 'row' }, h('label', {}, 'When I finish'), ack),
+      h('div', { class: 'row' }, h('label', {}, 'Wake word'), h('label', { class: 'small' }, wake, ' Only listen to requests that start with “Nova”')),
+      h('div', { class: 'row' }, h('label', {}, 'Look'), h('label', { class: 'small' }, avatar, ' Show Nova as an animated face')),
+      h('div', { class: 'actions' },
+        h('button', { type: 'button', onclick: () => { closeModal(m); if (!state.started) openWelcome(); } }, 'Cancel'),
+        h('button', { class: 'primary', type: 'submit' }, 'Save'))));
+    syncProvider();
+    closeModal(modal('welcome'));
+    m.classList.add('open');
+    setTimeout(() => (keyInput.value ? modelInput : keyInput).focus(), 50);
+  }
+
+  async function openGallery() {
+    const m = modal('gallery');
+    const all = ((await idb('creations', 'readonly', (s) => s.getAll()).catch(() => [])) || []).sort((a, b) => b.updated - a.updated);
+    const nameInput = h('input', { placeholder: 'Name this creation', value: canvas.name || titleOf(current()) || '', style: 'flex:1;min-width:0' });
+    const cards = all.map((c) => {
+      const open = () => { pushVersion(c.html, `Opened ${c.name}`); canvas.name = c.name; history.length = 0; autosave(); closeModal(m); say(`Here's ${c.name}.`); };
+      return h('div', { class: 'gcard' },
+        h('div', { class: 'gthumb', title: 'Open', onclick: open }, h('iframe', { sandbox: 'allow-scripts', srcdoc: c.html, loading: 'lazy', tabindex: '-1', 'aria-hidden': 'true' })),
+        h('div', { class: 'gmeta' }, h('b', { title: c.name }, c.name), h('span', { class: 'small' }, new Date(c.updated).toLocaleString()),
+          h('div', { class: 'tools' },
+            h('button', { onclick: open }, 'Open'),
+            h('button', { title: 'Download as an HTML file', onclick: () => download(c.html, c.name) }, '⬇'),
+            h('button', { title: 'Rename', onclick: async () => {
+              const n = prompt('New name', c.name);
+              if (n && n.trim()) { c.name = n.trim().slice(0, 80); await idb('creations', 'readwrite', (s) => s.put(c)); openGallery(); }
+            } }, '✎'),
+            h('button', { class: 'danger', title: 'Delete', onclick: async () => {
+              if (!confirm(`Delete “${c.name}”?`)) return;
+              await idb('creations', 'readwrite', (s) => s.delete(c.id));
+              openGallery();
+            } }, '🗑'))));
+    });
+    m.replaceChildren(h('div', { class: 'card wide' },
+      h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('h2', { style: 'flex:1' }, people.list.length > 1 && nameOf(me()) !== 'Me' ? `${nameOf(me())}'s gallery` : people.list.length > 1 ? 'My gallery' : 'Your gallery'), h('button', { onclick: () => closeModal(m) }, '✕')),
+      h('p', { class: 'small' }, 'Saved in this browser only. Download a creation to keep it, share it, or open it anywhere: it is a single web page.'),
+      h('form', { style: 'display:flex;gap:8px;margin-top:10px', onsubmit: async (e) => { e.preventDefault(); await saveToGallery(nameInput.value); openGallery(); } },
+        nameInput,
+        h('button', { class: 'on', type: 'submit', disabled: current() == null }, '💾 Save current'),
+        h('button', { type: 'button', disabled: current() == null, onclick: () => download(current(), nameInput.value) }, '⬇ Download')),
+      all.length ? h('div', { class: 'gallery' }, cards) : h('p', { style: 'margin-top:16px' }, 'Nothing saved yet. Make something, then say “save it as” and a name.')));
+    m.classList.add('open');
+  }
+
+  // ======================================================================
+  // Keyboard
+  // ======================================================================
+  const typing = (e) => { const t = e.target; return t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')); };
+  function onKey(e) {
+    const isS = e.code === 'KeyS' || /^[sS]$/.test(e.key || '');
+    if ((e.altKey && e.shiftKey && isS) || (CROS && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && isS)) { e.preventDefault(); toggleSketch(); return; }
+    if (e.altKey && e.shiftKey && (e.code === 'KeyA' || /^[aA]$/.test(e.key || ''))) { e.preventDefault(); toggleAdjust(); return; }
+    if (e.key === 'Escape') {
+      const open = openModalEl();
+      if (open && open.id !== 'welcome') { closeModal(open); if (!state.started) openWelcome(); return; }
+      if (sk.input) { finishSkText(false); return; }
+      if (sk.on) { clearSketch(); toggleSketch(false); return; }
+      if (state.adjusting) { toggleAdjust(false); return; }
+      if (state.pointing) { setPointing(false); return; }
+      if (state.busy || state.speaking) { interrupt(); return; }
+      return;
+    }
+    if (e.fromCanvas || typing(e) || openModalEl()) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (sk.on) {
+      if (ctrl && e.key.toLowerCase() === 'z') { e.preventDefault(); undoShape(); return; }
+      const t = { p: 'pen', b: 'box', a: 'arrow', t: 'text' }[e.key.toLowerCase()];
+      if (t && !ctrl && !e.altKey) { setSkTool(t); return; }
+      if (e.key === 'Enter') { e.preventDefault(); applySketch(); }
+      return;
+    }
+    if (ctrl && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+    else if (ctrl && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) { e.preventDefault(); redo(); }
+  }
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('resize', () => skSvg.setAttribute('viewBox', `0 0 ${innerWidth} ${innerHeight}`));
+
+  // ======================================================================
+  // Go
+  // ======================================================================
+  buildPanel();
+  renderPerson();
+  if (settings.panelPos) requestAnimationFrame(keepPanelOnScreen);
+  setAvatar(settings.avatar);
+  renderSketchBar();
+  renderAdjustBar();
+  restore().then(() => { renderButtons(); idleStatus(); });
+  if (configured()) openWelcome(); else openSettings();
+  if (window.speechSynthesis) loadVoices();
+  // Served from a web address (not opened as a file): work offline and be installable as an app.
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
+</script>
+</body>
+</html>
