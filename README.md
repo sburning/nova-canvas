@@ -90,6 +90,25 @@ If several people share a computer, each can have their own canvas, gallery, set
 
 People are kept apart, but not locked: anyone using the browser can switch to anyone. For real privacy, use separate browser profiles or separate computer accounts.
 
+## When some sounds come out differently
+
+Speech recognition writes down what it hears. If someone says R more like W, "make the balloon red" can arrive as "make the balloon wed". In ⚙ **Settings → How I speak**, tick what applies:
+
+- R sounds like W ("wed" for "red", "wabbit" for "rabbit")
+- L sounds like W or Y ("yewwow" for "yellow")
+- TH sounds like F, D or V ("free" for "three", "dat" for "that")
+- S sounds like TH, a lisp ("thun" for "sun")
+
+You can also list **words you often say** (a pet called Rover, Grandma Rita) and add **anything else** in your own words ("I stutter, so ignore repeated words").
+
+With any of these on:
+
+- **The AI is told how you speak.** It works out what you meant from the sounds and from the page, and answers with the real words. It never corrects you.
+- **The other guesses go along too.** Nova asks the speech recognizer for its other guesses and sends them as clues.
+- **Nova's own commands still work.** "Wedo" redoes, "stawt ovew" starts over, and "switch to Wiley" finds Riley.
+
+Each person has their own settings, so this only applies to the people who need it.
+
 ## Settings (⚙)
 
 - **AI connection:** the provider, key, model and, for "Other", the server URL.

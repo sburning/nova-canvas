@@ -230,9 +230,11 @@
     wake: false, // only act on speech that starts with "Nova"
     avatar: false, // animated face instead of the text panel
     snap: true, // ✥ Adjust: snap into line with other things
+    speech: { r: false, l: false, th: false, s: false, note: '', words: '' }, // how this person speaks (see SPEECH_PATTERNS)
     panelPos: '',
   };
   const settings = Object.assign({}, SETTING_DEFAULTS, store.get('settings', {}));
+  settings.speech = Object.assign({}, SETTING_DEFAULTS.speech, settings.speech);
   const saveSettings = () => store.set('settings', settings);
 
   // API keys live apart from the other settings: localStorage when "remember" is on, else only for this tab.
@@ -535,6 +537,46 @@ Rules for the page:
 - Hand changes: the person moved or resized elements with the mouse. These are only a preview; make them real in the page's own code. Use the final position and size given for each. Where an element snapped into line with something (centred in the window, lined up with another element's edge or centre), write it as that alignment (for example centring, or the same left edge as that element), not as a pixel offset that only happens to match. If the element sits in a flex or grid layout, prefer changing the order, alignment, gap or size there; if it is absolutely positioned, change its left/top (or right/bottom); otherwise use whatever positioning fits how the page is built. Do not add a CSS translate or transform just to reproduce the move, unless the element already uses transforms for its position.
 If the person only asks a question or is chatting, answer in one or two sentences and leave out the code block; the page stays as it is.`;
   // Sent when edits don't match the page: ask once for the whole page instead.
+  // ======================================================================
+  // How the person speaks: speech recognition writes down what it hears, not what they meant.
+  // Each pattern tells the AI what to expect, and lets Nova's own commands match the way it sounds.
+  // ======================================================================
+  const SPEECH_PATTERNS = {
+    r: { label: 'R sounds like W', example: '“wed” for “red”, “wabbit” for “rabbit”',
+      prompt: 'They say R like W, so the text may have a W, or a different real word, where they said R: "wed" for "red", "wabbit" for "rabbit", "fwog" or "fog" for "frog", "twee" for "tree", "dwaw" or "jaw" for "draw", "white" for "right", "wing" for "ring", "wock" for "rock", "wainbow" for "rainbow".',
+      fold: (w) => w.replace(/r/g, 'w') },
+    l: { label: 'L sounds like W or Y', example: '“yewwow” for “yellow”',
+      prompt: 'They say L like W or Y: "yewwow" for "yellow", "wight" for "light", "pwanet" for "planet", "yion" for "lion", "bwue" for "blue".',
+      fold: (w) => w.replace(/l/g, 'w') },
+    th: { label: 'TH sounds like F, D or V', example: '“free” for “three”, “dat” for “that”',
+      prompt: 'They say TH like F, D or V: "free" for "three", "fing" for "thing", "dat" for "that", "bruvver" for "brother", "baff" for "bath".',
+      fold: (w) => w.replace(/^th/, 'd').replace(/th/g, 'f').replace(/v/g, 'f') },
+    s: { label: 'S sounds like TH (a lisp)', example: '“thun” for “sun”',
+      prompt: 'They say S and Z like TH: "thun" or "fun" for "sun", "thnake" for "snake", "thtar" for "star", "thoo" for "zoo".',
+      fold: (w) => w.replace(/th/g, 's').replace(/z/g, 's') },
+  };
+  const speechHelpOn = () => Object.keys(SPEECH_PATTERNS).some((k) => settings.speech[k]) || !!settings.speech.note.trim() || !!settings.speech.words.trim();
+  /** Turn a phrase into how it might sound for this person, so "wedo" and "redo" come out the same. */
+  function soundFold(text) {
+    const pats = Object.keys(SPEECH_PATTERNS).filter((k) => settings.speech[k]);
+    return String(text || '').toLowerCase().replace(/[’']/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ')
+      .map((w) => pats.reduce((x, k) => SPEECH_PATTERNS[k].fold(x), w).replace(/(.)\1+/g, '$1')).join(' ');
+  }
+  /** The system prompt, plus how this person speaks (kept in the system prompt: it rarely changes). */
+  function systemPrompt() {
+    if (!speechHelpOn()) return SYSTEM;
+    const sp = settings.speech;
+    const lines = Object.keys(SPEECH_PATTERNS).filter((k) => sp[k]).map((k) => '- ' + SPEECH_PATTERNS[k].prompt);
+    if (sp.words.trim()) lines.push(`- Names and words they often use: ${sp.words.trim()}. A word that sounds like one of these probably is one.`);
+    if (sp.note.trim()) lines.push(`- In their own words: ${sp.note.trim()}`);
+    return SYSTEM + `
+
+How this person speaks:
+Speech recognition turns their voice into the text you get, and it writes down what it heard, which is not always what they meant.
+${lines.join('\n')}
+Work out what they meant from the sounds and from what is on the page ("put a wed bawoon by the cake" on a party page means a red balloon). Sometimes you also get other ways the recognizer heard it: use them as clues. Never correct, mention or copy how they speak: just do what they meant, and use the real words in your sentence. If it could mean two different things, pick the one that fits best and say which in your sentence ("I made the balloon red").`;
+  }
+
   const RETRY_FULL = (reason) => `Your last reply did not change the page (${reason}). Send the complete updated page instead, with the change they asked for really made, in a single \`\`\`html code block, with no other text.`;
 
   // ======================================================================
@@ -1214,7 +1256,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
   const HISTORY_TURNS = 4;
   let request = null; // { controller, started, att }
 
-  function buildUserTurn(text, a) {
+  function buildUserTurn(text, a, { alts = [], spoken = false } = {}) {
     const parts = [];
     const html = current();
     parts.push(html == null ? '[Current page]\nThe canvas is blank.' : '[Current page]\n```html\n' + html + '\n```');
@@ -1225,7 +1267,8 @@ If the person only asks a question or is chatting, answer in one or two sentence
     if (a.images.length) parts.push(`[Reference ${a.images.length > 1 ? 'pictures' : 'picture'}] ${sketchImg ? 'After the sketch, the' : 'The'} attached ${a.images.length > 1 ? 'images are' : 'image is'} what they want it to look like.`);
     if (a.adjust) parts.push('[Hand changes] They moved or resized these elements with the mouse. Window coordinates in px; "before" and "after" are the on-screen boxes; "html" is the element as it was before (may be cut short):\n' + JSON.stringify(a.adjust));
     if (a.errors.length) parts.push('[Script errors on the current page]\n' + a.errors.map((e) => `- ${e.message}${e.line ? ` (line ${e.line})` : ''}`).join('\n'));
-    parts.push('[Request]\n' + text);
+    if (spoken && alts.length && speechHelpOn()) parts.push('[Other ways the speech recognizer heard it]\n' + alts.map((x) => '- ' + x).join('\n'));
+    parts.push((spoken && speechHelpOn() ? '[Request, as the speech recognizer heard it]\n' : '[Request]\n') + text);
     const images = [];
     if (sketchImg) images.push(sketchImg);
     images.push(...a.images.map((i) => ({ mime: i.mime, data: i.data })));
@@ -1265,7 +1308,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
         if (s.kind === 'html' && !s.closed) { lastPreview = Date.now(); previewed = true; previewPartial(s.body); }
       }
     };
-    const result = await callModel({ system: SYSTEM, turns, signal: req.controller.signal, onText });
+    const result = await callModel({ system: systemPrompt(), turns, signal: req.controller.signal, onText });
     if (prefix) result.text = joinContinuation(prefix, result.text);
     return { result, spokeEarly, previewed };
   }
@@ -1301,17 +1344,20 @@ If the person only asks a question or is chatting, answer in one or two sentence
     return result;
   }
 
-  async function deliver(text, source) {
+  async function deliver(text, source, { alts = [] } = {}) {
     text = String(text || '').trim();
     if (!text && hasAttachments()) text = att.sketch ? 'Build what I sketched.' : att.adjust ? 'Make my hand changes permanent.' : att.images.length ? 'Make it look like this.' : 'Change this.';
     if (!text) return;
     showHeard(text);
     if (await localCommand(text)) return;
+    // "wedo" for "redo": try again with the command it sounds like.
+    const heardAs = speechHelpOn() && soundAlikeCommand(text);
+    if (heardAs && await localCommand(heardAs)) return;
     if (!configured()) { openSettings(); return say(`First, connect me to an AI in settings.`); }
     if (request) restoreAttachments(cancelRequest(true));
 
     const a = takeAttachments();
-    const userTurn = buildUserTurn(text, a);
+    const userTurn = buildUserTurn(text, a, { alts, spoken: source === 'voice' });
     const turns = [];
     for (const t of history.slice(-HISTORY_TURNS)) {
       turns.push({ role: 'user', text: t.user });
@@ -1437,6 +1483,28 @@ If the person only asks a question or is chatting, answer in one or two sentence
   }
 
   // Things Nova handles on its own, without asking the AI.
+  // Nova's own commands, as said: used to recognise them when speech help is on ("stawt ovew" → "start over").
+  const COMMAND_PHRASES = ['undo', 'undo that', 'go back', 'redo', 'redo that', 'put it back', 'start over', 'start again', 'clear the canvas',
+    'clear the screen', 'new canvas', 'blank canvas', 'download it', 'save it', 'save this', 'open my gallery', 'show me the gallery', 'show me your face',
+    'switch back to text', 'text mode', 'let me move things', 'move things around', 'what can you do', 'help', 'who am i', 'switch person', 'add a person'];
+  const COMMAND_PREFIXES = ['save it as ', 'save this as ', 'save it called ', 'switch to ', 'change to ', 'i am ', 'im ', 'this is '];
+  function soundAlikeCommand(text) {
+    const t = text.toLowerCase().replace(/^(?:hey |ok |okay )?nova[,.!\s]+/, '').replace(/[.!?]+$/, '').trim();
+    const f = soundFold(t);
+    if (!f) return null;
+    const whole = COMMAND_PHRASES.find((p) => soundFold(p) === f);
+    if (whole) return whole === t ? null : whole;
+    const words_ = t.split(/\s+/);
+    for (const p of COMMAND_PREFIXES) {
+      const n = p.trim().split(' ').length;
+      if (words_.length > n && soundFold(words_.slice(0, n).join(' ')) === soundFold(p)) {
+        const rest = text.trim().split(/\s+/).slice(n + (/^(?:hey |ok |okay )?nova\b/i.test(text) ? 1 : 0)).join(' ');
+        return (p + rest).replace(/^im /, "i'm ");
+      }
+    }
+    return null;
+  }
+
   async function localCommand(text) {
     const t = text.toLowerCase().replace(/^(?:hey |ok |okay )?nova[,.!\s]+/, '').replace(/[.!?]+$/, '').trim();
     if (/^(undo|undo that|go back|take that back|undo the last (change|thing))$/.test(t)) { undo(); return true; }
@@ -1477,7 +1545,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
   // ======================================================================
   const state = {
     started: false, muted: false, busy: false, speaking: false, pointing: false, adjusting: false, previewing: false,
-    rec: null, buffer: [], bufferConf: null, flushTimer: 0,
+    rec: null, buffer: [], bufferConf: null, bufferAlts: [], flushTimer: 0,
     speechText: '', speechEndedAt: 0, ackText: '', ackUntil: 0, utterance: null,
   };
 
@@ -1658,6 +1726,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
     rec.lang = settings.lang;
     rec.continuous = true;
     rec.interimResults = true;
+    rec.maxAlternatives = speechHelpOn() ? 4 : 1; // other guesses help the AI when speech is hard to hear
     rec.onstart = () => { if (!state.speaking && !state.busy) idleStatus(); };
     rec.onresult = onResult;
     rec.onerror = (e) => {
@@ -1677,6 +1746,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
   function stopRec() {
     clearTimeout(state.flushTimer);
     state.buffer = [];
+    state.bufferAlts = [];
     if (state.rec) { const r = state.rec; state.rec = null; try { r.abort(); } catch { /* already stopped */ } }
   }
   function toggleMute() {
@@ -1703,6 +1773,9 @@ If the person only asks a question or is chatting, answer in one or two sentence
       const r = e.results[i];
       if (r.isFinal) {
         finalText += ' ' + r[0].transcript;
+        const alts = [];
+        for (let k = 1; k < r.length; k++) if (r[k].transcript.trim()) alts.push(r[k].transcript.trim());
+        if (alts.length) state.bufferAlts.push({ at: state.buffer.length, main: r[0].transcript.trim(), alts });
         const c = r[0].confidence;
         if (typeof c === 'number' && c > 0) state.bufferConf = Math.min(state.bufferConf ?? 1, c);
       } else interim += r[0].transcript;
@@ -1735,8 +1808,15 @@ If the person only asks a question or is chatting, answer in one or two sentence
   function flush() {
     clearTimeout(state.flushTimer);
     let text = state.buffer.join(' ').replace(/\s+/g, ' ').trim();
+    // Whole-sentence alternatives: the sentence with one part swapped for another guess.
+    const alts = [];
+    for (const seg of state.bufferAlts) for (const alt of seg.alts) {
+      const t = text.replace(seg.main, alt).replace(/\s+/g, ' ').trim();
+      if (t !== text && !alts.includes(t)) alts.push(t);
+    }
     state.buffer = [];
     state.bufferConf = null;
+    state.bufferAlts = [];
     if (!text) return;
     const w = words(text);
     if (w.length && w.length <= 2 && FILLER_START.has(w[0]) && !COMPLETE.has(w.join(' '))) return showHeard('', `(ignored) ${text}`);
@@ -1746,7 +1826,7 @@ If the person only asks a question or is chatting, answer in one or two sentence
       if (!text) return showHeard('', `Say “${NAME}” and your request together.`);
     }
     if (state.busy && words(text).length <= 2 && !COMPLETE.has(text.toLowerCase().replace(/[.!?]+$/, ''))) return; // stray words while working
-    deliver(text, 'voice');
+    deliver(text, 'voice', { alts: alts.slice(0, 4) });
   }
 
   // ======================================================================
@@ -2389,6 +2469,8 @@ If the person only asks a question or is chatting, answer in one or two sentence
     savePeople();
     for (const k of Object.keys(settings)) delete settings[k];
     Object.assign(settings, SETTING_DEFAULTS, store.get('settings', {}));
+    settings.speech = Object.assign({}, SETTING_DEFAULTS.speech, settings.speech);
+    if (state.rec) { stopRec(); startRec(); } // alternatives on or off for this person
     keys = loadKeys();
     canvas.versions = [null]; canvas.labels = ['Blank canvas']; canvas.idx = 0; canvas.name = ''; canvas.errors = [];
     history.length = 0;
@@ -2414,7 +2496,9 @@ If the person only asks a question or is chatting, answer in one or two sentence
   }
   function findPerson(name) {
     const n = String(name || '').toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim();
-    return n ? people.list.find((p) => nameOf(p).toLowerCase() === n) : null;
+    if (!n) return null;
+    return people.list.find((p) => nameOf(p).toLowerCase() === n)
+      || (speechHelpOn() ? people.list.find((p) => soundFold(nameOf(p)) === soundFold(n)) : null);
   }
   function openPeople() {
     const m = modal('people');
@@ -2756,6 +2840,9 @@ If the person only asks a question or is chatting, answer in one or two sentence
     const ack = h('select', {}, ...[['voice', 'Say “Got it”'], ['chime', 'Chime'], ['off', 'Nothing']].map(([v, l]) => h('option', { value: v, selected: settings.ack === v }, l)));
     const wake = h('input', { type: 'checkbox', checked: settings.wake });
     const avatar = h('input', { type: 'checkbox', checked: settings.avatar });
+    const speechBoxes = Object.fromEntries(Object.keys(SPEECH_PATTERNS).map((k) => [k, h('input', { type: 'checkbox', checked: !!settings.speech[k] })]));
+    const speechWords = h('input', { value: settings.speech.words, placeholder: 'Rover, Grandma Rita, dinosaur…', 'aria-label': 'Names and words I often say' });
+    const speechNote = h('input', { value: settings.speech.note, placeholder: 'For example: I stutter, so ignore repeated words', 'aria-label': 'Anything else about how I talk' });
 
     const save = () => {
       keyDraft[provider] = keyInput.value.trim();
@@ -2770,6 +2857,10 @@ If the person only asks a question or is chatting, answer in one or two sentence
       settings.silenceMs = Number(pause.value) || 1200;
       settings.ack = ack.value;
       settings.wake = wake.checked;
+      const speechWas = speechHelpOn();
+      settings.speech = Object.assign({}, settings.speech, Object.fromEntries(Object.entries(speechBoxes).map(([k, b]) => [k, b.checked])),
+        { words: speechWords.value.trim().slice(0, 300), note: speechNote.value.trim().slice(0, 300) });
+      if (state.rec && speechWas !== speechHelpOn()) { stopRec(); startRec(); }
       keys = keyDraft;
       saveKeys();
       saveSettings();
@@ -2801,6 +2892,12 @@ If the person only asks a question or is chatting, answer in one or two sentence
       h('div', { class: 'row' }, h('label', {}, 'When I finish'), ack),
       h('div', { class: 'row' }, h('label', {}, 'Wake word'), h('label', { class: 'small' }, wake, ' Only listen to requests that start with “Nova”')),
       h('div', { class: 'row' }, h('label', {}, 'Look'), h('label', { class: 'small' }, avatar, ' Show Nova as an animated face')),
+      h('h3', {}, 'How I speak'),
+      h('p', { class: 'small' }, 'If some sounds come out differently, tick them, so Nova works out what you mean. Just for this person.'),
+      Object.keys(SPEECH_PATTERNS).map((k) => h('div', { class: 'row' }, h('span'),
+        h('label', { class: 'small' }, speechBoxes[k], ` ${SPEECH_PATTERNS[k].label}: ${SPEECH_PATTERNS[k].example}`))),
+      h('div', { class: 'row' }, h('label', {}, 'Words I often say'), speechWords),
+      h('div', { class: 'row' }, h('label', {}, 'Anything else'), speechNote),
       h('div', { class: 'actions' },
         h('button', { type: 'button', onclick: () => { closeModal(m); if (!state.started) openWelcome(); } }, 'Cancel'),
         h('button', { class: 'primary', type: 'submit' }, 'Save'))));
